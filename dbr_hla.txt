@@ -1,0 +1,2285 @@
+Проект по CI-CD базы на Постгре.
+
+Способы использования
+	1. Установка на существующую базу
+		1.1 Имеем DDL на создание базы со всеми необходимыми объектами
+		1.2 Создаём набор DDLей, где в каждом расположено создание одного объекта. Если имеем ситуацию с закольцованными ссылками,
+		    то размещаем остаток определения объекта там, где можем, а в описании самого объекта добавляем соответствующий коммент.
+		    Фактически нам надо создать под каждый объект набор ссылок, откуда можно добыть весь объект полностью.
+	2. Добавление задачи
+		2.1 Создаём SQL-файл, у которого есть номер задачи (ссылка на Jira) + реализация описанного в нём.
+		2.2 Ставим его на разработческую среду (+ отладка)
+		2.3 После того, как считаем задачу решённой, регистрируем SQL в DBR
+	3. Создание релиза
+		3.1 Имеем набор задач, поставленных на ДЕВ и не вошедших ни в один релиз
+		3.2 Выбираем из них задачи, которые должны составить релиз (по умолчанию - все) и говорим, что это релиз
+	4. Внесение исправлений в добавленную задачу
+		Тут есть два варианта:
+		- Исправление с отменой - получить обратно весь SQL, написать скрипт, его отменяющий, переписать задачу заново
+		- Исправление того, что уже наделали
+	5. Исправление релиза - возможности регулируются статусом релиза
+		- Добавление/удаление задачи
+			Удаление задачи - см п.4.(исправление с отменой)
+			Добавление задачи
+		- Изменение одной или нескольких задач релиза (см п.4)
+
+Вы описали архитектуру специализированной системы управления версиями и миграциями баз данных (DBR — Database Release / Registry), ориентированной на объектно-ориентированный подход с сохранением истории задач (Jira) и атомарных DDL.
+Подобный пайплайн отлично решает проблему «простыней» SQL-скриптов и позволяет собирать релизы как конструктор. Ниже представлена структурная схема реализации такой системы: модель данных, логика работы модулей и инструменты, на базе которых это можно построить.
+
+1. Модель данных ядра (Мета-база DBR)
+	Чтобы система умела связывать задачи, релизы и разрозненные куски DDL, ей нужна собственная схема метаданных (в отдельной схеме или легкой БД вроде PostgreSQL/SQLite):
+	• db_objects (Реестр объектов): object_id, schema_name, object_name, object_type (TABLE, VIEW, PROCEDURE, FK и т.д.).
+	• object_ddl_chunks (Части определения объектов): Решает проблему закольцованных ссылок (п. 1.2).
+		• chunk_id, object_id, chunk_type (PRIMARY — основной CREATE, DEPENDENCY_PATCH — вынесенные ALTER TABLE ... ADD CONSTRAINT или права).
+		• file_path — ссылка на файл в репозитории.
+		• depends_on_object_id — граф зависимостей для правильного порядка сборки.
+	• tasks (Задачи из Jira): task_id, jira_key (например, PROJ-123), jira_url, status (DEV_TESTING, REGISTERED, REVERTED), sql_up (скрипт наката), sql_down (скрипт отката).
+	• task_object_links (Связь задач и объектов): Какая задача какие объекты затронула.
+	• releases (Релизы): release_id, version_tag, status (DRAFT — можно менять состав, FROZEN — только хотфиксы, DEPLOYED — закрыт).
+	• release_tasks: Связь release_id <-> task_id с порядковым номером применения (execution_order).
+2. Реализация бизнес-процессов
+	Этап 1: Инициализация (Baseline и распил DDL)
+		1. Парсинг и распил (п. 1.1–1.2): Пишется парсер (на базе Python + sqlglot или регулярных выражений под ваш диалект SQL), который принимает монолитный дамп схемы.
+		2. Разрешение циклов:
+			• Базовые структуры (CREATE TABLE без внешних ключей, типы, последовательности) сохраняются в основные файлы объектов (/objects/tables/users.sql).
+			• Внешние ключи (FOREIGN KEY), триггеры и перекрестные представления выносятся в отдельные файлы (/objects/constraints/fk_users_roles.sql).
+			• Парсер автоматически добавляет в конец основного файла комментарий-метатег, например: -- @dbr-ref: constraints/fk_users_roles.sql. При запросе «дай мне объект целиком» система склеивает основной файл и все файлы по тегам @dbr-ref.
+	Этап 2: Жизненный цикл задачи (п. 2)
+		1. Создание: Разработчик создает ветку или файл PROJ-123.sql. В шапке файла метаданные: -- Jira: https://jira.../PROJ-123.
+		2. Накат на DEV: CLI-утилита или CI/CD-пайплайн применяет скрипт на DEV-базу. Задаче присваивается статус IN_PROGRESS.
+		3. Регистрация в DBR: Разработчик выполняет команду (например, dbr task register PROJ-123). Система:
+			• Фиксирует хэш скрипта (защита от несанкционированных правок задним числом).
+			• Парсит SQL из задачи, чтобы обновить актуальное состояние эталонных файлов объектов (из п. 1.2).
+			• Переводит задачу в статус READY_FOR_RELEASE.
+	Этап 3: Сборка релиза (п. 3)
+		1. Система делает выборку: SELECT * FROM tasks WHERE status = 'READY_FOR_RELEASE' AND release_id IS NULL.
+		2. Интерфейс (CLI или Web UI) выводит список. Пользователь подтверждает состав (по умолчанию выбраны все).
+		3. Создается сущность релиза в статусе DRAFT. Из скриптов выбранных задач формируется единый релизный артефакт (или пакет миграций) с учетом зависимостей между задачами.
+	Этап 4: Исправления в задачах (п. 4)
+		• Вариант А: Исправление с отменой (Rollback & Recreate):
+			1. Система выгружает исходный SQL задачи PROJ-123.
+			2. Разработчик пишет компенсирующий скрипт (PROJ-123_revert.sql), который откатывает изменения на DEV, и новую версию (PROJ-123_v2.sql).
+			3. Старая запись в DBR помечается как REVERTED (история сохраняется для аудита), а v2 регистрируется как активная.
+		• Вариант Б: Исправление поверх (Patch / Amend):
+			• Если задача еще не ушла в прод, система позволяет прикрепить к ней патч-скрипт (PROJ-123_fix1.sql). При сборке релиза они склеятся последовательно: PROJ-123.sql + PROJ-123_fix1.sql.
+	Этап 5: Управление релизом (п. 5)
+		Машина состояний (State Machine) релиза жестко контролирует доступные действия:
+		• Статус DRAFT (Черновик):
+			• Удаление задачи: Задача отвязывается от релиза (возвращается в пул свободных). Если нужно убрать ее изменения с DEV-базы, запускается сценарий из п. 4 (Вариант А).
+			• Добавление задачи: Любая задача в статусе READY_FOR_RELEASE привязывается к релизу.
+			• Изменение задачи: Разрешено (пересборка релиза происходит автоматически).
+		• Статус FROZEN / TESTING (На тестировании / QA):
+			• Прямое удаление или изменение задач заблокировано.
+			• Любое исправление требует создания новой задачи-хотфикса, ее прогона через DEV и явного добавления в релиз с повышением минорной версии.
+		• Статус DEPLOYED (Установлен на PROD):
+			• Релиз полностью закрыт для изменений (Read-Only). Любые правки идут только через новые задачи в следующий релиз.
+3. На чем это можно реализовать?
+	Готового коробочного инструмента, который на 100% повторяет логику «распила DDL с комментариями-ссылками + привязка к статусам Jira», нет, но это отлично собирается как надстройка над существующими движками:
+		1. Движок накатки: Liquibase или Flyway (под капотом). Ваша система DBR будет выступать как генератор changelog.xml / SQL-файлов для них, беря на себя всю бизнес-логику статусов, Jira и парсинга DDL.
+		2. Бэкенд и CLI: Python (библиотека sqlglot для разбора AST-дерева SQL-запросов и поиска циклических зависимостей, FastAPI для веб-интерфейса и интеграции с Jira Webhooks, Typer для удобной консольной утилиты разработчика).
+		3. Хранение кода: Git. Каждая регистрация задачи в DBR или сборка релиза автоматически делает коммит в репозиторий, где хранятся распиленные эталонные DDL-файлы объектов.
+
+Какая СУБД используется - Postgres 
+В каком формате планируется интерфейс для разработчиков - CLI- утилита, в дальнейшем возможен веб-портал
+Для построения такой системы лучше всего использовать Python (Typer для CLI + FastAPI для будущего веб-портала + psycopg для работы с БД + pglast — обертка над родным парсером PostgreSQL libpg_query).
+Ниже представлена практическая архитектура реализации каждого вашего пункта под этот стек.
+
+1. Реализация распила DDL и циклических ссылок (п. 1)
+	Для Postgres не нужно парсить дамп регулярками. Есть два надежных пути:
+		1. Через pg_dump + парсер pglast: Снимаем pg_dump -s (только схема), прогоняем через pglast (он строит точное AST-дерево Postgres).
+		2. Генерация напрямую из pg_catalog: Запросы к системным таблицам (pg_class, pg_attribute, pg_constraint, pg_proc).
+		Как разруливаются циклы (п. 1.2):
+		При разборе AST-дерева скрипт разделяет каждый объект на Тело (Body) и Связи (Links):
+		• Файл tables/orders.sql (Основное тело):sql
+			CREATE TABLE public.orders (
+			    id bigint PRIMARY KEY,
+			    user_id bigint NOT NULL,
+			    created_at timestamptz DEFAULT now()
+			);
+			-- @dbr-ref: constraints/fk_orders_users.sql
+			-- @dbr-ref: triggers/trg_orders_audit.sql
+		• Файл constraints/fk_orders_users.sql (Вынесенная циклическая зависимость):sql
+			ALTER TABLE public.orders 
+			    ADD CONSTRAINT fk_orders_users FOREIGN KEY (user_id) REFERENCES public.users(id);
+	Когда разработчик вводит dbr object get public.orders, утилита читает tables/orders.sql, находит все теги -- @dbr-ref: и склеивает их в единый валидный SQL.
+2. База метаданных DBR (схема dbr_meta)
+	Чтобы CLI и будущий веб-портал работали с одними данными, логику лучше держать не в локальных файлах, а в выделенной схеме dbr_meta прямо на DEV-сервере (или в отдельной служебной БД Postgres).
+	Основные таблицы:
+	• dbr_meta.objects — реестр объектов и путей к их главным файлам.
+	• dbr_meta.object_refs — граф зависимостей (какие файлы нужно подтянуть для полной сборки объекта).
+	• dbr_meta.tasks — задачи (jira_key, author, status, up_sql, down_sql, checksum).
+	• dbr_meta.releases — релизы (version, status: DRAFT | FROZEN | DEPLOYED, created_at).
+	• dbr_meta.release_tasks — связь задач с релизами и их порядок накатки (seq_num).
+3. Поток команд CLI-утилиты (п. 2–5)
+	Вот как будет выглядеть ежедневная работа разработчика в терминале:
+	Работа с задачей (п. 2)
+		1. dbr task new PROJ-123 — создает шаблон файла tasks/PROJ-123.sql с шапкой для ссылки на Jira и секциями -- UP и -- DOWN (опционально).
+		2. dbr task apply PROJ-123 — накатывает скрипт на DEV-базу в транзакции. Если упала ошибка — откатывает и сообщает строку. Статус задачи в БД становится TESTING.
+		3. dbr task register PROJ-123 — фиксирует задачу как готовую:
+			• Считает SHA-256 хэш файла (защита от тихих правок).
+			• Через pglast анализирует, какие таблицы/функции изменились, и обновляет эталонные DDL-файлы в папке /objects.
+			• Переводит статус в REGISTERED (доступна для релиза).
+	Сборка релиза (п. 3)
+		1. dbr release create v1.4.0 — запрашивает из dbr_meta.tasks все задачи со статусом REGISTERED, не привязанные к релизам.
+		2. Выводит интерактивный чек-лист в консоли (по умолчанию выбраны все задачи [x]). Разработчик может снять галочки пробелом и нажать Enter.
+		3. Создается релиз v1.4.0 в статусе DRAFT.
+	Исправления в задачах (п. 4)
+		• Вариант А (С отменой):
+			dbr task revert PROJ-123 — выгружает исходный SQL задачи, создает шаблон PROJ-123_revert.sql. После того как разработчик напишет откат и применит его на DEV, система помечает старую задачу как REVERTED и позволяет создать PROJ-123_v2.
+			• Вариант Б (Патч поверх):
+			dbr task amend PROJ-123 — разблокирует задачу (если она еще не в DEPLOYED релизе), создает файл PROJ-123_fix1.sql и при сборке релиза автоматически склеивает их по порядку.
+	Управление релизом (п. 5)
+		Команды проверяют текущий статус релиза в dbr_meta.releases:
+		• dbr release add-task v1.4.0 PROJ-125 — работает только если релиз в статусе DRAFT.
+		• dbr release remove-task v1.4.0 PROJ-123 — отвязывает задачу от релиза (она снова становится свободной) и предлагает сразу запустить dbr task revert PROJ-123, чтобы убрать ее изменения с DEV.
+		• dbr release freeze v1.4.0 — переводит в FROZEN (запрет на удаление/редактирование задач, релиз уходит в QA/Staging).
+		• dbr release build v1.4.0 — собирает финальный монолитный SQL-скрипт (или пакет для Liquibase/Flyway) для накатки на PROD.
+4. Архитектурный задел под будущий Веб-портал
+	Чтобы переход от CLI к веб-порталу прошел без переписывания ядра, разделите проект на два слоя с первого дня:
+		1. Ядро (dbr-core): Чистая Python-библиотека без привязки к консоли (никаких print() или input()). Все функции возвращают структуры данных (Pydantic-модели) и выбрасывают типизированные исключения.
+		2. Интерфейсы:
+		• Сейчас: тонкая обертка на Typer, которая вызывает методы dbr-core и красиво рисует таблицы в терминале (через библиотеку Rich).
+		• Потом: тонкая обертка на FastAPI, которая дергает те же самые методы dbr-core по REST API.
+
+Ниже представлен готовый SQL-скрипт для PostgreSQL (версии 13+), реализующий ядро вашей системы в выделенной схеме dbr_meta.
+Ключевые особенности спроектированной схемы:
+	1. Защита целостности через триггеры: Логика статусов (машина состояний) зашита прямо в БД. Ни CLI, ни будущий веб-портал, ни ручной SQL-запрос не смогут случайно изменить задачи внутри релиза в статусе FROZEN или DEPLOYED.
+	2. Поддержка распиленных DDL (п. 1.2): Таблицы objects и object_chunks хранят граф файлов и комментариев-ссылок (@dbr-ref).
+	3. Поддержка обоих сценариев исправления задач (п. 4):
+		• Исправление поверх (Patch): реализовано через таблицу task_scripts с порядковым номером (seq_num). К одной задаче можно прикрепить основной скрипт (seq_num = 1) и сколько угодно фиксов (seq_num = 2, 3...).
+		• Исправление с отменой (Revert): реализовано через статус REVERTED, сохранение компенсирующего скрипта revert_sql и ссылку replaces_task_id на новую версию задачи.
+Полный SQL-скрипт инициализации схемы dbr_meta
+	### Как эта схема закрывает ваши сценарии:
+	1. **Пункт 3.1 (Выбор свободных задач для релиза):** CLI-утилита просто делает `SELECT * FROM dbr_meta.v_unreleased_tasks;`. Представление само отфильтрует задачи в статусе `REGISTERED`, которые еще не попали ни в один активный релиз.
+	2. **Пункт 3.2 и 5 (Сборка релиза):** Для получения готового скрипта CLI делает `SELECT * FROM dbr_meta.v_release_build_plan WHERE version_tag = 'v1.4.0';` — строки уже отсортированы сначала по порядку задач в релизе (`execution_order`), а затем по порядку патчей внутри каждой задачи (`patch_seq`).
+	3. **Пункт 4 (Исправление с отменой):** Вы делаете `UPDATE dbr_meta.tasks SET status = 'REVERTED', revert_sql = '...' WHERE task_id = 10;`. Благодаря частичному уникальному индексу `uq_active_jira_key`, сразу после этого система разрешит завести новую задачу с тем же самым номером Jira (`PROJ-123`) и ссылкой `replaces_task_id = 10`.
+	sql
+	-- ============================================================================
+	-- Инициализация схемы метаданных DBR (Database Release & Registry)
+	-- СУБД: PostgreSQL 13+
+	-- ============================================================================
+
+	CREATE SCHEMA IF NOT EXISTS dbr_meta;
+
+	-- ----------------------------------------------------------------------------
+	-- 1. Перечисления (ENUMs) для жесткого контроля статусов
+	-- ----------------------------------------------------------------------------
+
+	CREATE TYPE dbr_meta.task_status AS ENUM (
+	    'DRAFT',       -- Файл создан, еще не накатывался на DEV
+	    'TESTING',     -- Накачен на DEV, идет отладка
+	    'REGISTERED',  -- Зафиксирован в DBR, готов к включению в релиз
+	    'REVERTED'     -- Отменен компенсирующим скриптом
+	);
+
+	CREATE TYPE dbr_meta.release_status AS ENUM (
+	    'DRAFT',       -- Черновик: можно добавлять, удалять и менять задачи
+	    'FROZEN',      -- Заморожен (передан в QA/Staging): состав фиксирован
+	    'DEPLOYED',    -- Установлен на PROD: полностью закрыт (Read-Only)
+	    'CANCELLED'    -- Релиз отменен
+	);
+
+	CREATE TYPE dbr_meta.chunk_type AS ENUM (
+	    'PRIMARY',     -- Основное тело объекта (CREATE TABLE, CREATE FUNCTION...)
+	    'DEPENDENCY'   -- Вынесенная циклическая связь (ALTER TABLE ADD FK, TRIGGER...)
+	);
+
+	-- ----------------------------------------------------------------------------
+	-- 2. Реестр объектов БД и граф распиленных DDL (Пункт 1.2)
+	-- ----------------------------------------------------------------------------
+
+	CREATE TABLE dbr_meta.objects (
+	    object_id     BIGSERIAL PRIMARY KEY,
+	    schema_name   TEXT NOT NULL,
+	    object_name   TEXT NOT NULL,
+	    object_type   TEXT NOT NULL, -- TABLE, VIEW, FUNCTION, SEQUENCE, TYPE и т.д.
+	    main_file     TEXT NOT NULL, -- Относительный путь в Git, напр. 'tables/orders.sql'
+	    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+	    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+	    
+	    CONSTRAINT uq_object_identity UNIQUE (schema_name, object_name, object_type)
+	);
+
+	COMMENT ON TABLE dbr_meta.objects IS 'Реестр всех эталонных объектов базы данных';
+
+	CREATE TABLE dbr_meta.object_chunks (
+	    chunk_id      BIGSERIAL PRIMARY KEY,
+	    object_id     BIGINT NOT NULL REFERENCES dbr_meta.objects(object_id) ON DELETE CASCADE,
+	    chunk_type    dbr_meta.chunk_type NOT NULL,
+	    file_path     TEXT NOT NULL, -- Путь к файлу куска DDL
+	    load_order    INT NOT NULL DEFAULT 1, -- Порядок склейки при сборке полного объекта
+	    ref_comment   TEXT, -- Текст тега, напр. '-- @dbr-ref: constraints/fk_orders_users.sql'
+	    
+	    CONSTRAINT uq_object_chunk_file UNIQUE (object_id, file_path)
+	);
+
+	COMMENT ON TABLE dbr_meta.object_chunks IS 'Составные части DDL объекта для разрешения циклических ссылок';
+
+	-- ----------------------------------------------------------------------------
+	-- 3. Задачи и их SQL-скрипты (Пункты 2 и 4)
+	-- ----------------------------------------------------------------------------
+
+	CREATE TABLE dbr_meta.tasks (
+	    task_id           BIGSERIAL PRIMARY KEY,
+	    jira_key          TEXT NOT NULL, -- Например, 'PROJ-123'
+	    jira_url          TEXT NOT NULL, -- Полная ссылка на задачу в Jira
+	    description       TEXT,
+	    author            TEXT NOT NULL DEFAULT current_user,
+	    status            dbr_meta.task_status NOT NULL DEFAULT 'DRAFT',
+	    
+	    -- Поля для сценария "Исправление с отменой" (п. 4)
+	    revert_sql        TEXT,          -- Скрипт, отменяющий изменения задачи на DEV
+	    replaces_task_id  BIGINT REFERENCES dbr_meta.tasks(task_id), -- Ссылка на старую отмененную версию задачи
+	    
+	    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+	    registered_at     TIMESTAMPTZ,
+	    
+	    -- Один и тот же jira_key может встречаться повторно, только если предыдущая версия была REVERTED
+	    CONSTRAINT chk_revert_has_sql CHECK (status <> 'REVERTED' OR revert_sql IS NOT NULL)
+	);
+
+	-- Уникальный индекс: нельзя иметь две активные (не REVERTED) задачи с одним ключом Jira
+	CREATE UNIQUE INDEX uq_active_jira_key 
+	    ON dbr_meta.tasks (jira_key) 
+	    WHERE status <> 'REVERTED';
+
+	COMMENT ON TABLE dbr_meta.tasks IS 'Задачи разработки, привязанные к Jira';
+
+	CREATE TABLE dbr_meta.task_scripts (
+	    script_id     BIGSERIAL PRIMARY KEY,
+	    task_id       BIGINT NOT NULL REFERENCES dbr_meta.tasks(task_id) ON DELETE CASCADE,
+	    seq_num       INT NOT NULL DEFAULT 1, -- 1 = основной скрипт, 2+ = исправления поверх (Amend/Patch)
+	    file_name     TEXT NOT NULL,          -- Например, 'PROJ-123.sql', 'PROJ-123_fix1.sql'
+	    sql_content   TEXT NOT NULL,          -- Сам текст SQL
+	    checksum      TEXT NOT NULL,          -- SHA-256 хэш для защиты от несанкционированных правок
+	    applied_at    TIMESTAMPTZ,            -- Когда накачен на DEV
+	    
+	    CONSTRAINT uq_task_script_seq UNIQUE (task_id, seq_num)
+	);
+
+	COMMENT ON TABLE dbr_meta.task_scripts IS 'SQL-скрипты задачи (поддерживает добавление патчей поверх основного скрипта)';
+
+	-- Связь задач с затронутыми объектами (для понимания, какие эталонные DDL нужно обновить)
+	CREATE TABLE dbr_meta.task_object_links (
+	    task_id       BIGINT NOT NULL REFERENCES dbr_meta.tasks(task_id) ON DELETE CASCADE,
+	    object_id     BIGINT NOT NULL REFERENCES dbr_meta.objects(object_id) ON DELETE RESTRICT,
+	    action_type   TEXT NOT NULL, -- 'CREATE', 'ALTER', 'DROP'
+	    PRIMARY KEY (task_id, object_id)
+	);
+
+	-- ----------------------------------------------------------------------------
+	-- 4. Релизы и состав релизов (Пункты 3 и 5)
+	-- ----------------------------------------------------------------------------
+
+	CREATE TABLE dbr_meta.releases (
+	    release_id    BIGSERIAL PRIMARY KEY,
+	    version_tag   TEXT NOT NULL UNIQUE, -- Например, 'v1.4.0'
+	    status        dbr_meta.release_status NOT NULL DEFAULT 'DRAFT',
+	    release_notes TEXT,
+	    created_by    TEXT NOT NULL DEFAULT current_user,
+	    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+	    frozen_at     TIMESTAMPTZ,
+	    deployed_at   TIMESTAMPTZ
+	);
+
+	CREATE TABLE dbr_meta.release_tasks (
+	    release_id      BIGINT NOT NULL REFERENCES dbr_meta.releases(release_id) ON DELETE CASCADE,
+	    task_id         BIGINT NOT NULL REFERENCES dbr_meta.tasks(task_id) ON DELETE RESTRICT,
+	    execution_order INT NOT NULL, -- Порядок накатки задач внутри релиза
+	    added_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+	    
+	    PRIMARY KEY (release_id, task_id),
+	    CONSTRAINT uq_release_exec_order UNIQUE (release_id, execution_order)
+	);
+
+	-- ============================================================================
+	-- 5. ТРИГГЕРЫ ЗАЩИТЫ И БИЗНЕС-ЛОГИКИ (Машина состояний)
+	-- ============================================================================
+
+	-- 5.1. Защита скриптов задачи:
+	-- - Нельзя менять уже зарегистрированные скрипты (только добавлять новый seq_num, если задача не в FROZEN/DEPLOYED релизе)
+	-- - Нельзя трогать задачи, входящие в FROZEN или DEPLOYED релиз
+	CREATE OR REPLACE FUNCTION dbr_meta.trg_protect_task_scripts()
+	RETURNS TRIGGER AS $$
+	DECLARE
+	    v_task_status dbr_meta.task_status;
+	    v_rel_status  dbr_meta.release_status;
+	    v_target_task_id BIGINT;
+	BEGIN
+	    v_target_task_id := COALESCE(NEW.task_id, OLD.task_id);
+
+	    SELECT status INTO v_task_status 
+	    FROM dbr_meta.tasks WHERE task_id = v_target_task_id;
+
+	    -- Проверяем, не входит ли задача в закрытый/замороженный релиз
+	    SELECT r.status INTO v_rel_status
+	    FROM dbr_meta.release_tasks rt
+	    JOIN dbr_meta.releases r ON r.release_id = rt.release_id
+	    WHERE rt.task_id = v_target_task_id
+	      AND r.status IN ('FROZEN', 'DEPLOYED')
+	    LIMIT 1;
+
+	    IF v_rel_status IS NOT NULL THEN
+	        RAISE EXCEPTION 'Операция запрещена: задача привязана к релизу в статусе %', v_rel_status;
+	    END IF;
+
+	    -- Если задача уже REGISTERED, запрещаем UPDATE/DELETE существующих скриптов (разрешен только INSERT нового патча)
+	    IF v_task_status = 'REGISTERED' AND TG_OP IN ('UPDATE', 'DELETE') THEN
+	        RAISE EXCEPTION 'Нельзя изменять или удалять зарегистрированный скрипт. Добавьте новый патч (seq_num + 1) или отмените задачу (REVERTED).';
+	    END IF;
+
+	    IF v_task_status = 'REVERTED' THEN
+	        RAISE EXCEPTION 'Задача уже отменена (REVERTED) и закрыта для любых изменений.';
+	    END IF;
+
+	    RETURN COALESCE(NEW, OLD);
+	END;
+	$$ LANGUAGE plpgsql;
+
+	CREATE TRIGGER protect_task_scripts_trigger
+	    BEFORE INSERT OR UPDATE OR DELETE ON dbr_meta.task_scripts
+	    FOR EACH ROW EXECUTE FUNCTION dbr_meta.trg_protect_task_scripts();
+
+	-- ----------------------------------------------------------------------------
+	-- 5.2. Защита состава релиза (Пункт 5):
+	-- Менять состав (добавлять/удалять задачи, менять порядок) можно ТОЛЬКО в статусе DRAFT
+	-- ----------------------------------------------------------------------------
+	CREATE OR REPLACE FUNCTION dbr_meta.trg_protect_release_composition()
+	RETURNS TRIGGER AS $$
+	DECLARE
+	    v_rel_status dbr_meta.release_status;
+	    v_task_status dbr_meta.task_status;
+	    v_target_rel_id BIGINT;
+	BEGIN
+	    v_target_rel_id := COALESCE(NEW.release_id, OLD.release_id);
+
+	    SELECT status INTO v_rel_status 
+	    FROM dbr_meta.releases WHERE release_id = v_target_rel_id;
+
+	    IF v_rel_status <> 'DRAFT' THEN
+	        RAISE EXCEPTION 'Изменение состава релиза запрещено: текущий статус релиза — % (разрешено только в DRAFT)', v_rel_status;
+	    END IF;
+
+	    -- При добавлении задачи проверяем, что она зарегистрирована и не занята в другом активном релизе
+	    IF TG_OP = 'INSERT' THEN
+	        SELECT status INTO v_task_status FROM dbr_meta.tasks WHERE task_id = NEW.task_id;
+	        
+	        IF v_task_status <> 'REGISTERED' THEN
+	            RAISE EXCEPTION 'В релиз можно добавить только задачу в статусе REGISTERED (текущий статус: %)', v_task_status;
+	        END IF;
+
+	        IF EXISTS (
+	            SELECT 1 FROM dbr_meta.release_tasks rt
+	            JOIN dbr_meta.releases r ON r.release_id = rt.release_id
+	            WHERE rt.task_id = NEW.task_id AND r.status <> 'CANCELLED'
+	        ) THEN
+				RAISE EXCEPTION 'Задача ID % уже включена в другой активный релиз', NEW.task_id;
+			END IF;
+		END IF;
+		RETURN COALESCE(NEW, OLD);
+	END;
+	$$ LANGUAGE plpgsql;
+	CREATE TRIGGER protect_release_composition_trigger BEFORE INSERT OR UPDATE OR DELETE ON dbr_meta.release_tasks
+		FOR EACH ROW EXECUTE FUNCTION dbr_meta.trg_protect_release_composition();
+
+	-- 5.3. Защита переходов статусов самого релиза (State Machine)
+	CREATE OR REPLACE FUNCTION dbr_meta.trg_validate_release_transition()
+		RETURNS TRIGGER AS $$
+	BEGIN
+		IF OLD.status = 'DEPLOYED' THEN
+			RAISE EXCEPTION 'Релиз % уже установлен на PROD (DEPLOYED). Любые изменения запрещены.', OLD.version_tag;
+		END IF;
+		IF OLD.status = 'CANCELLED' THEN
+			RAISE EXCEPTION 'Релиз % отменен (CANCELLED) и не может быть восстановлен.', OLD.version_tag;
+		END IF;
+
+		-- Фиксация временных меток при смене статусов
+		IF NEW.status = 'FROZEN' AND OLD.status = 'DRAFT' THEN
+			NEW.frozen_at := now();
+		ELSIF NEW.status = 'DEPLOYED' AND OLD.status IN ('DRAFT', 'FROZEN') THEN
+			NEW.deployed_at := now();
+		END IF;
+		RETURN NEW;
+	END;
+	$$ LANGUAGE plpgsql; 
+	CREATE TRIGGER validate_release_transition_trigger BEFORE UPDATE OF status ON dbr_meta.releases FOR EACH ROW EXECUTE FUNCTION dbr_meta.trg_validate_release_transition();
+
+	-- 6. Удобные представления (Views) для CLI и будущего Web-портала
+	-- Список свободных задач, готовых к включению в новый релиз (Пункт 3.1)
+	CREATE OR REPLACE VIEW dbr_meta.v_unreleased_tasks AS
+		SELECT
+			t.task_id,
+			t.jira_key,
+			t.jira_url,
+			t.description,
+			t.author,
+			t.registered_at,
+			count(ts.script_id) AS scripts_count
+		FROM dbr_meta.tasks t
+			JOIN dbr_meta.task_scripts ts ON ts.task_id = t.task_id
+		WHERE t.status = 'REGISTERED'
+		      AND NOT EXISTS (
+				SELECT 1 FROM dbr_meta.release_tasks rt
+				JOIN dbr_meta.releases r ON r.release_id = rt.release_id
+				WHERE rt.task_id = t.task_id AND r.status <> 'CANCELLED'
+			)
+		GROUP BY t.task_id;
+
+	-- Готовый к сборке SQL по релизам в правильном порядке
+	CREATE OR REPLACE VIEW dbr_meta.v_release_build_plan AS
+		SELECT
+			r.version_tag,
+			r.status AS release_status,
+			rt.execution_order,
+			t.jira_key,
+			ts.seq_num AS patch_seq,
+			ts.file_name,
+			ts.sql_content,
+			ts.checksum
+		FROM dbr_meta.releases r
+			JOIN dbr_meta.release_tasks rt ON rt.release_id = r.release_id
+			JOIN dbr_meta.tasks t ON t.task_id = rt.task_id
+			JOIN dbr_meta.task_scripts ts ON ts.task_id = t.task_id
+		ORDER BY r.release_id, rt.execution_order, ts.seq_num;
+---
+Что делаем дальше по проекту:
+* Напишем **прототип парсера на Python (`pglast`)**, который берет дамп базы, раскладывает по файлам и расставляет теги `-- @dbr-ref` (реализация п. 1.1–1.2)?
+* Соберем **каркас CLI-утилиты на Python (`Typer` + `psycopg`)**, который подключается к этой схеме `dbr_meta` и выполняет команды `task` и `release`?
+
+dbr_tool/
+├── requirements.txt
+├── dbr/
+│   ├── __init__.py
+│   ├── db.py           # Подключение к Postgres
+│   ├── parser.py       # Парсер DDL (pglast) и распил по файлам с @dbr-ref
+│   └── cli.py          # Команды Typer (init, task, release, object)
+├── repo/               # Папка для хранения распиленных DDL (эталон БД)
+└── tasks/              # Папка для рабочих SQL-файлов разработчиков
+
+requirements.txt:
+	text
+	typer[all]>=0.12.0
+	psycopg[binary]>=3.1.0
+	pglast>=6.0
+1. Модуль подключения к БД (dbr/db.py)
+	import os
+	import psycopg
+	from psycopg.rows import dict_row
+
+	def get_conn():
+	    # Строка подключения берется из переменной окружения или дефолтная для DEV
+	    dsn = os.getenv("DBR_DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/dev_db")
+	    return psycopg.connect(dsn, row_factory=dict_row)
+2. Парсер DDL и разрешение циклов (dbr/parser.py)
+	Этот модуль берет сырой дамп (pg_dump -s), разбирает его через AST-дерево PostgreSQL (pglast), 
+	разделяет основные объекты (CREATE TABLE, CREATE FUNCTION) и зависимости (ALTER TABLE ... ADD CONSTRAINT, CREATE TRIGGER), 
+	раскладывает по файлам и проставляет теги -- @dbr-ref:.
+
+	import os
+	from pathlib import Path
+	import pglast
+	from pglast import ast, stream
+
+	class DDLParser:
+	    def __init__(self, repo_dir: str = "repo"):
+	        self.repo_dir = Path(repo_dir)
+	        # Словарь: (schema, table_name) -> список путей к зависимым файлам
+	        self.dependencies_map: dict[tuple[str, str], list[str]] = {}
+	        # Список основных файлов: (schema, obj_name, obj_type, rel_path)
+	        self.primary_objects: list[tuple[str, str, str, str]] = []
+
+	    def parse_and_split(self, dump_sql: str, db_conn=None):
+	        """Разбирает дамп, создает файлы и регистрирует их в dbr_meta."""
+	        parsed = pglast.parse_sql(dump_sql)
+	        
+	        primary_files: dict[Path, str] = {}
+	        dep_files: dict[Path, str] = {}
+
+	        for raw_stmt in parsed:
+	            stmt = raw_stmt.stmt
+	            sql_text = stream.RawStream()(stmt) + ";\n"
+
+	            # 1. Создание таблиц (PRIMARY)
+	            if isinstance(stmt, ast.CreateStmt):
+	                schema = stmt.relation.schemaname or "public"
+	                name = stmt.relation.relname
+	                rel_path = f"{schema}/tables/{name}.sql"
+	                full_path = self.repo_dir / rel_path
+	                primary_files[full_path] = sql_text
+	                self.primary_objects.append((schema, name, "TABLE", rel_path))
+
+	            # 2. Создание функций / процедур (PRIMARY)
+	            elif isinstance(stmt, ast.CreateFunctionStmt):
+	                names = [n.sval for n in stmt.funcname]
+	                schema = names[0] if len(names) > 1 else "public"
+	                name = names[-1]
+	                rel_path = f"{schema}/functions/{name}.sql"
+	                full_path = self.repo_dir / rel_path
+	                primary_files[full_path] = sql_text
+	                self.primary_objects.append((schema, name, "FUNCTION", rel_path))
+
+	            # 3. Вынесенные ограничения / внешние ключи (DEPENDENCY - разрыв циклов)
+	            elif isinstance(stmt, ast.AlterTableStmt):
+	                schema = stmt.relation.schemaname or "public"
+	                table_name = stmt.relation.relname
+	                # Извлекаем имя констрейнта, если есть
+	                constr_name = "alter"
+	                for cmd in stmt.cmds:
+	                    if isinstance(cmd.def_, ast.Constraint) and cmd.def_.conname:
+	                        constr_name = cmd.def_.conname
+	                
+	                rel_path = f"{schema}/constraints/{table_name}_{constr_name}.sql"
+	                full_path = self.repo_dir / rel_path
+	                dep_files[full_path] = sql_text
+	                self.dependencies_map.setdefault((schema, table_name), []).append(rel_path)
+
+	            # 4. Триггеры (DEPENDENCY)
+	            elif isinstance(stmt, ast.CreateTrigStmt):
+	                schema = stmt.relation.schemaname or "public"
+	                table_name = stmt.relation.relname
+	                trig_name = stmt.trigname
+	                rel_path = f"{schema}/triggers/{table_name}_{trig_name}.sql"
+	                full_path = self.repo_dir / rel_path
+	                dep_files[full_path] = sql_text
+	                self.dependencies_map.setdefault((schema, table_name), []).append(rel_path)
+
+	        # Записываем зависимые файлы
+	        for path, content in dep_files.items():
+	            path.parent.mkdir(parents=True, exist_ok=True)
+	            path.write_text(content, encoding="utf-8")
+
+	        # Записываем основные файлы с добавлением комментариев @dbr-ref
+	        for schema, name, obj_type, rel_path in self.primary_objects:
+	            full_path = self.repo_dir / rel_path
+	            full_path.parent.mkdir(parents=True, exist_ok=True)
+	            content = primary_files[full_path]
+	            
+	            refs = self.dependencies_map.get((schema, name), [])
+	            if refs:
+	                content += "\n-- DBR Dependency References:\n"
+	                for ref in refs:
+	                    content += f"-- @dbr-ref: {ref}\n"
+	            
+	            full_path.write_text(content, encoding="utf-8")
+
+	        # Если передано соединение с БД, сохраняем граф в dbr_meta
+	        if db_conn:
+	            self._sync_to_db(db_conn)
+
+	    def _sync_to_db(self, conn):
+	        with conn.cursor() as cur:
+	            for schema, name, obj_type, main_file in self.primary_objects:
+	                cur.execute("""
+	                    INSERT INTO dbr_meta.objects (schema_name, object_name, object_type, main_file)
+	                    VALUES (%s, %s, %s, %s)
+	                    ON CONFLICT (schema_name, object_name, object_type) 
+	                    DO UPDATE SET main_file = EXCLUDED.main_file, updated_at = now()
+	                    RETURNING object_id;
+	                """, (schema, name, obj_type, main_file))
+	                obj_id = cur.fetchone()["object_id"]
+
+	                # Главный кусок
+	                cur.execute("""
+	                    INSERT INTO dbr_meta.object_chunks (object_id, chunk_type, file_path, load_order)
+	                    VALUES (%s, 'PRIMARY', %s, 1)
+	                    ON CONFLICT (object_id, file_path) DO NOTHING;
+	                """, (obj_id, main_file))
+
+	                # Зависимые куски
+	                for idx, ref_path in enumerate(self.dependencies_map.get((schema, name), []), start=2):
+	                    ref_comment = f"-- @dbr-ref: {ref_path}"
+	                    cur.execute("""
+	                        INSERT INTO dbr_meta.object_chunks (object_id, chunk_type, file_path, load_order, ref_comment)
+	                        VALUES (%s, 'DEPENDENCY', %s, %s, %s)
+	                        ON CONFLICT (object_id, file_path) DO NOTHING;
+	                    """, (obj_id, ref_path, idx, ref_comment))
+	        conn.commit()
+
+	    def assemble_full_object(self, main_rel_path: str) -> str:
+	        """Собирает полный DDL объекта по тегам @dbr-ref (п. 1.2)."""
+	        main_file = self.repo_dir / main_rel_path
+	        if not main_file.exists():
+	            raise FileNotFoundError(f"Файл {main_file} не найден")
+	        
+	        lines = main_file.read_text(encoding="utf-8").splitlines()
+	        result_sql = []
+	        refs_to_load = []
+
+	        for line in lines:
+	            if line.strip().startswith("-- @dbr-ref:"):
+	                ref_path = line.split(":", 1)[1].strip()
+	                refs_to_load.append(ref_path)
+	            else:
+	                result_sql.append(line)
+
+	        for ref in refs_to_load:
+	            ref_file = self.repo_dir / ref
+	            if ref_file.exists():
+	                result_sql.append(f"\n-- [Attached from {ref}]")
+	                result_sql.append(ref_file.read_text(encoding="utf-8"))
+
+	        return "\n".join(result_sql)
+3. CLI-утилита на Typer + psycopg (dbr/cli.py)
+	Реализует все ваши сценарии: инициализацию дампа, работу с задачами, исправления (патч и откат), сборку и заморозку релизов.
+	import hashlib
+	from pathlib import Path
+	import typer
+	from rich.console import Console
+	from rich.table import Table
+	from dbr.db import get_conn
+	from dbr.parser import DDLParser
+
+	app = typer.Typer(help="DBR — Система управления версиями и релизами PostgreSQL")
+	task_app = typer.Typer(help="Управление задачами (Jira)")
+	release_app = typer.Typer(help="Управление релизами")
+	obj_app = typer.Typer(help="Работа с эталонными объектами БД")
+
+	app.add_typer(task_app, name="task")
+	app.add_typer(release_app, name="release")
+	app.add_typer(obj_app, name="object")
+
+	console = Console()
+	TASKS_DIR = Path("tasks")
+
+	# ============================================================================
+	# 1. Инициализация и объекты (Пункт 1)
+	# ============================================================================
+
+	@app.command("init-baseline")
+	def init_baseline(dump_file: Path):
+	    """Разрезает исходный DDL дамп на объекты с тегами @dbr-ref и загружает в dbr_meta."""
+	    sql = dump_file.read_text(encoding="utf-8")
+	    parser = DDLParser(repo_dir="repo")
+	    with get_conn() as conn:
+	        parser.parse_and_split(sql, db_conn=conn)
+	    console.print(f"[green]Готово![/green] Обработано объектов: {len(parser.primary_objects)}")
+
+	@obj_app.command("get")
+	def get_full_object(main_file_path: str):
+	    """Собирает полный DDL объекта со всеми зависимостями по тегам @dbr-ref."""
+	    parser = DDLParser(repo_dir="repo")
+	    full_sql = parser.assemble_full_object(main_file_path)
+	    console.print(full_sql)
+
+	# ============================================================================
+	# 2. Задачи (Пункты 2 и 4)
+	# ============================================================================
+
+	@task_app.command("new")
+	def task_new(jira_key: str, jira_url: str, description: str = ""):
+	    """2.1 Создает шаблон SQL-файла задачи и регистрирует черновик в БД."""
+	    TASKS_DIR.mkdir(exist_ok=True)
+	    file_path = TASKS_DIR / f"{jira_key}.sql"
+	    
+	    template = f"-- Jira: {jira_url}\n-- Task: {jira_key} | {description}\n\n-- Напишите ваш SQL ниже:\n"
+	    file_path.write_text(template, encoding="utf-8")
+
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("""
+	            INSERT INTO dbr_meta.tasks (jira_key, jira_url, description, status)
+	            VALUES (%s, %s, %s, 'DRAFT') RETURNING task_id;
+	        """, (jira_key, jira_url, description))
+	        conn.commit()
+	    
+	    console.print(f"[green]Создан файл задачи:[/green] {file_path}")
+
+	@task_app.command("apply")
+	def task_apply(jira_key: str, patch_num: int = 1):
+	    """2.2 Накатывает скрипт задачи на DEV-базу в транзакции и переводит в TESTING."""
+	    file_name = f"{jira_key}.sql" if patch_num == 1 else f"{jira_key}_fix{patch_num - 1}.sql"
+	    file_path = TASKS_DIR / file_name
+	    sql_content = file_path.read_text(encoding="utf-8")
+	    checksum = hashlib.sha256(sql_content.encode("utf-8")).hexdigest()
+
+	    with get_conn() as conn, conn.cursor() as cur:
+	        try:
+	            # 1. Выполняем сам SQL разработчика на DEV
+	            cur.execute(sql_content)
+	            
+	            # 2. Фиксируем в dbr_meta
+	            cur.execute("SELECT task_id FROM dbr_meta.tasks WHERE jira_key = %s AND status <> 'REVERTED'", (jira_key,))
+	            task_id = cur.fetchone()["task_id"]
+
+	            cur.execute("""
+	                INSERT INTO dbr_meta.task_scripts (task_id, seq_num, file_name, sql_content, checksum, applied_at)
+	                VALUES (%s, %s, %s, %s, %s, now())
+	                ON CONFLICT (task_id, seq_num) 
+	                DO UPDATE SET sql_content = EXCLUDED.sql_content, checksum = EXCLUDED.checksum, applied_at = now();
+	            """, (task_id, patch_num, file_name, sql_content, checksum))
+
+	            cur.execute("UPDATE dbr_meta.tasks SET status = 'TESTING' WHERE task_id = %s AND status = 'DRAFT';", (task_id,))
+	            conn.commit()
+	            console.print(f"[green]Скрипт {file_name} успешно накачен на DEV.[/green]")
+	        except Exception as e:
+	            conn.rollback()
+	            console.print(f"[red]Ошибка накатки SQL (выполнен ROLLBACK):[/red]\n{e}")
+	            raise typer.Exit(1)
+
+	@task_app.command("register")
+	def task_register(jira_key: str):
+	    """2.3 Фиксирует задачу как готовую к релизу (статус REGISTERED)."""
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("""
+	            UPDATE dbr_meta.tasks 
+	            SET status = 'REGISTERED', registered_at = now()
+	            WHERE jira_key = %s AND status = 'TESTING'
+	            RETURNING task_id;
+	        """, (jira_key,))
+	        row = cur.fetchone()
+	        if not row:
+	            console.print("[red]Задача не найдена или не находится в статусе TESTING.[/red]")
+	            raise typer.Exit(1)
+	        conn.commit()
+	    console.print(f"[green]Задача {jira_key} зарегистрирована в DBR и готова к релизу![/green]")
+
+	@task_app.command("amend")
+	def task_amend(jira_key: str):
+	    """4 (Вариант Б). Создает файл патча поверх уже добавленной задачи."""
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("""
+	            SELECT t.task_id, COALESCE(MAX(ts.seq_num), 1) + 1 AS next_seq
+	            FROM dbr_meta.tasks t
+	            LEFT JOIN dbr_meta.task_scripts ts ON ts.task_id = t.task_id
+	            WHERE t.jira_key = %s AND t.status <> 'REVERTED'
+	            GROUP BY t.task_id;
+	        """, (jira_key,))
+	        row = cur.fetchone()
+	        if not row:
+	            console.print("[red]Активная задача не найдена.[/red]")
+	            raise typer.Exit(1)
+	        
+	        next_seq = row["next_seq"]
+	        patch_file = TASKS_DIR / f"{jira_key}_fix{next_seq - 1}.sql"
+	        patch_file.write_text(f"-- Patch #{next_seq - 1} for {jira_key}\n", encoding="utf-8")
+	        console.print(f"[yellow]Создан файл исправления:[/yellow] {patch_file}")
+	        console.print(f"После редактирования выполните: [bold]dbr task apply {jira_key} --patch-num {next_seq}[/bold]")
+
+	@task_app.command("revert")
+	def task_revert(jira_key: str, revert_file: Path = typer.Option(None, help="Файл с компенсирующим SQL")):
+	    """4 (Вариант А). Выгружает SQL задачи или применяет скрипт отмены (REVERTED)."""
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("SELECT task_id FROM dbr_meta.tasks WHERE jira_key = %s AND status <> 'REVERTED'", (jira_key,))
+	        task = cur.fetchone()
+	        if not task:
+	            console.print("[red]Активная задача не найдена.[/red]")
+	            raise typer.Exit(1)
+	        task_id = task["task_id"]
+
+	        # Если файл отката не передан — просто выгружаем весь исходный SQL задачи для анализа
+	        if not revert_file:
+	            cur.execute("SELECT seq_num, file_name, sql_content FROM dbr_meta.task_scripts WHERE task_id = %s ORDER BY seq_num", (task_id,))
+	            console.print(f"[bold cyan]=== Исходный SQL задачи {jira_key} ===[/bold cyan]")
+	            for s in cur.fetchall():
+	                console.print(f"-- File: {s['file_name']} (seq {s['seq_num']})\n{s['sql_content']}")
+	            console.print("[yellow]Напишите скрипт отмены и запустите: dbr task revert <KEY> --revert-file <path>[/yellow]")
+	            return
+
+	        # Если файл отката передан — накатываем его и переводим задачу в REVERTED
+	        rev_sql = revert_file.read_text(encoding="utf-8")
+	        try:
+	            cur.execute(rev_sql)
+	            cur.execute("UPDATE dbr_meta.tasks SET status = 'REVERTED', revert_sql = %s WHERE task_id = %s", (rev_sql, task_id))
+	            conn.commit()
+	            console.print(f"[green]Изменения задачи {jira_key} отменены. Статус: REVERTED. Теперь можно создать задачу заново.[/green]")
+	        except Exception as e:
+	            conn.rollback()
+	            console.print(f"[red]Ошибка выполнения отката:[/red] {e}")
+
+	# ============================================================================
+	# 3. Релизы (Пункты 3 и 5)
+	# ============================================================================
+
+	@release_app.command("create")
+	def release_create(version: str, exclude: list[str] = typer.Option([], help="Ключи Jira для исключения")):
+	    """3.1-3.2 Собирает релиз из всех свободных задач (кроме исключенных)."""
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("SELECT * FROM dbr_meta.v_unreleased_tasks ORDER BY registered_at;")
+	        free_tasks = [t for t in cur.fetchall() if t["jira_key"] not in exclude]
+
+	        if not free_tasks:
+	            console.print("[yellow]Нет свободных зарегистрированных задач для релиза.[/yellow]")
+	            raise typer.Exit(0)
+
+	        cur.execute("INSERT INTO dbr_meta.releases (version_tag) VALUES (%s) RETURNING release_id;", (version,))
+	        rel_id = cur.fetchone()["release_id"]
+
+	        for order, t in enumerate(free_tasks, start=1):
+	            cur.execute("""
+	                INSERT INTO dbr_meta.release_tasks (release_id, task_id, execution_order)
+	                VALUES (%s, %s, %s);
+	            """, (rel_id, t["task_id"], order))
+
+	        conn.commit()
+	        console.print(f"[green]Релиз {version} (DRAFT) создан. Включено задач: {len(free_tasks)}[/green]")
+
+	@release_app.command("build")
+	def release_build(version: str, out_file: Path = None):
+	    """Собирает единый SQL-скрипт релиза в правильном порядке задач и патчей."""
+	    out_file = out_file or Path(f"release_{version}.sql")
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("SELECT * FROM dbr_meta.v_release_build_plan WHERE version_tag = %s;", (version,))
+	        rows = cur.fetchall()
+	        if not rows:
+	            console.print("[red]Релиз пуст или не найден.[/red]")
+	            raise typer.Exit(1)
+
+	        bundle = [f"-- ==========================================\n-- RELEASE: {version}\n-- ==========================================\n"]
+	        for r in rows:
+	            bundle.append(f"-- Task: {r['jira_key']} | File: {r['file_name']} (patch {r['patch_seq']})")
+	            bundle.append(r["sql_content"])
+	            bundle.append("")
+
+	        out_file.write_text("\n".join(bundle), encoding="utf-8")
+
+			console.print(f"[green]Релизный скрипт собран:[/green] {out_file}")
+
+	@release_app.command("set-status")
+	def release_set_status(version: str, status: str):
+	# ============================================================================
+	#5. Меняет статус релиза (FROZEN, DEPLOYED, CANCELLED). Защищено триггерами БД."""
+	# ============================================================================
+	with get_conn() as conn, conn.cursor() as cur:
+	try:
+		cur.execute("UPDATE dbr_meta.releases SET status = %s WHERE version_tag = %s;", (status.upper(), version))
+		conn.commit()
+		console.print(f"[green]Статус релиза {version} изменен на {status.upper()}[/green]")
+	except Exception as e:
+		conn.rollback()
+		console.print(f"[red]БД отклонила изменение статуса:[/red] {e}")
+		if name == "main":
+			app()
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+В прошлом сообщении мы только согласовали план, но сам код на Python я ещё не выдавал. С прошлой сессии у тебя есть только SQL-скрипт создания схемы dbr_meta.
+Ниже — недостающие части: - ниже отчасти повторение того, что уже есть выше. Но надо будет сравнить две эти реализации!
+1. parser.py — парсер на pglast, который распиливает DDL-дамп по отдельным файлам, выносит внешние ключи/триггеры/индексы для разрыва циклических ссылок и проставляет в конце основных файлов комментарии -- @dbr-ref:.
+2. cli.py — каркас CLI-утилиты на Typer и psycopg для работы с задачами, релизами и сборки объектов.
+
+Подготовка окружения
+Установи необходимые библиотеки (для Ubuntu 24.04 лучше использовать виртуальное окружение venv):
+	python3 -m venv .venv
+	source .venv/bin/activate
+	pip install pglast typer "psycopg[binary]" rich
+1. Парсер DDL и генератор ссылок (parser.py)
+Скрипт принимает монолитный dump.sql (снятый через pg_dump -s), разбирает его через AST-парсер PostgreSQL (pglast), разделяет объекты на основные (PRIMARY) и зависимые (DEPENDENCY), раскладывает по каталогам и дописывает теги -- @dbr-ref: в хвост базовых объектов.
+	import re
+	from pathlib import Path
+	from collections import defaultdict
+	import pglast
+	from pglast import ast
+	from pglast.stream import RawStream
+
+
+	def sanitize_name(name: str) -> str:
+	    return re.sub(r"[^a-zA-Z0-9_.-]", "_", name)
+
+
+	def get_rel_name(range_var: ast.RangeVar) -> tuple[str, str]:
+	    schema = range_var.schemaname or "public"
+	    return schema, range_var.relname
+
+
+	def split_ddl(dump_path: Path, out_dir: Path) -> list[dict]:
+	    #=========================================================================
+	    #Разбирает DDL-дамп на отдельные файлы и разрешает циклические ссылки.
+	    #Возвращает метаданные для записи в dbr_meta.objects и dbr_meta.object_chunks.
+	    #=========================================================================
+	    sql_text = dump_path.read_text(encoding="utf-8")
+	    parsed = pglast.parse_sql(sql_text)
+
+	    objects_meta = {}  # (schema, name, type) -> dict
+	    refs_by_target = defaultdict(list)  # (schema, name) -> list of ref_paths
+
+	    for raw_stmt in parsed:
+	        stmt = raw_stmt.stmt
+	        stmt_sql = RawStream()(stmt) + ";\n"
+
+	        # 1. Базовые таблицы (PRIMARY)
+	        if isinstance(stmt, ast.CreateStmt):
+	            schema, name = get_rel_name(stmt.relation)
+	            rel_path = f"tables/{schema}.{sanitize_name(name)}.sql"
+	            target_file = out_dir / rel_path
+	            target_file.parent.mkdir(parents=True, exist_ok=True)
+	            target_file.write_text(stmt_sql, encoding="utf-8")
+
+	            objects_meta[(schema, name, "TABLE")] = {
+	                "schema_name": schema,
+	                "object_name": name,
+	                "object_type": "TABLE",
+	                "main_file": rel_path,
+	                "chunks": [{"type": "PRIMARY", "path": rel_path, "order": 1, "ref": None}],
+	            }
+
+	        # 2. Представления (VIEW)
+	        elif isinstance(stmt, ast.ViewStmt):
+	            schema, name = get_rel_name(stmt.view)
+	            rel_path = f"views/{schema}.{sanitize_name(name)}.sql"
+	            target_file = out_dir / rel_path
+	            target_file.parent.mkdir(parents=True, exist_ok=True)
+	            target_file.write_text(stmt_sql, encoding="utf-8")
+
+	            objects_meta[(schema, name, "VIEW")] = {
+	                "schema_name": schema,
+	                "object_name": name,
+	                "object_type": "VIEW",
+	                "main_file": rel_path,
+	                "chunks": [{"type": "PRIMARY", "path": rel_path, "order": 1, "ref": None}],
+	            }
+
+	        # 3. Функции и процедуры
+	        elif isinstance(stmt, ast.CreateFunctionStmt):
+	            names = [n.sval for n in stmt.funcname]
+	            schema = names[0] if len(names) > 1 else "public"
+	            name = names[-1]
+	            # Добавляем хэш от сигнатуры, чтобы перегруженные функции не затирали друг друга
+	            sig_hash = abs(hash(stmt_sql)) % 10000
+	            rel_path = f"functions/{schema}.{sanitize_name(name)}_{sig_hash}.sql"
+	            target_file = out_dir / rel_path
+	            target_file.parent.mkdir(parents=True, exist_ok=True)
+	            target_file.write_text(stmt_sql, encoding="utf-8")
+
+	            objects_meta[(schema, f"{name}_{sig_hash}", "FUNCTION")] = {
+	                "schema_name": schema,
+	                "object_name": name,
+	                "object_type": "FUNCTION",
+	                "main_file": rel_path,
+	                "chunks": [{"type": "PRIMARY", "path": rel_path, "order": 1, "ref": None}],
+	            }
+
+	        # 4. ALTER TABLE (вынесенные FK, PK, UNIQUE для разрыва циклов) -> DEPENDENCY
+	        elif isinstance(stmt, ast.AlterTableStmt):
+	            schema, name = get_rel_name(stmt.relation)
+	            cmd = stmt.cmds[0]
+	            con_name = "alter"
+	            if isinstance(cmd.def_, ast.Constraint) and cmd.def_.conname:
+	                con_name = cmd.def_.conname
+
+	            rel_path = f"constraints/{schema}.{sanitize_name(name)}__{sanitize_name(con_name)}.sql"
+	            target_file = out_dir / rel_path
+	            target_file.parent.mkdir(parents=True, exist_ok=True)
+	            target_file.write_text(stmt_sql, encoding="utf-8")
+
+	            ref_tag = f"-- @dbr-ref: {rel_path}"
+	            refs_by_target[(schema, name)].append((rel_path, ref_tag))
+
+	        # 5. Триггеры -> DEPENDENCY
+	        elif isinstance(stmt, ast.CreateTrigStmt):
+	            schema, name = get_rel_name(stmt.relation)
+	            trig_name = stmt.trigname
+	            rel_path = f"triggers/{schema}.{sanitize_name(name)}__{sanitize_name(trig_name)}.sql"
+	            target_file = out_dir / rel_path
+	            target_file.parent.mkdir(parents=True, exist_ok=True)
+	            target_file.write_text(stmt_sql, encoding="utf-8")
+
+	            ref_tag = f"-- @dbr-ref: {rel_path}"
+	            refs_by_target[(schema, name)].append((rel_path, ref_tag))
+
+	        # 6. Индексы -> DEPENDENCY
+	        elif isinstance(stmt, ast.IndexStmt):
+	            schema, name = get_rel_name(stmt.relation)
+	            idx_name = stmt.idxname or f"idx_{abs(hash(stmt_sql)) % 10000}"
+	            rel_path = f"indexes/{schema}.{sanitize_name(name)}__{sanitize_name(idx_name)}.sql"
+	            target_file = out_dir / rel_path
+	            target_file.parent.mkdir(parents=True, exist_ok=True)
+	            target_file.write_text(stmt_sql, encoding="utf-8")
+
+	            ref_tag = f"-- @dbr-ref: {rel_path}"
+	            refs_by_target[(schema, name)].append((rel_path, ref_tag))
+
+	    # Прописываем комментарии -- @dbr-ref в хвост базовых объектов
+	    for (schema, name, obj_type), meta in objects_meta.items():
+	        if (schema, name) in refs_by_target:
+	            main_file_path = out_dir / meta["main_file"]
+	            with main_file_path.open("a", encoding="utf-8") as f:
+	                f.write("\n-- Вынесенные зависимости объекта:\n")
+	                for idx, (dep_path, ref_tag) in enumerate(refs_by_target[(schema, name)], start=2):
+	                    f.write(f"{ref_tag}\n")
+	                    meta["chunks"].append({
+	                        "type": "DEPENDENCY",
+	                        "path": dep_path,
+	                        "order": idx,
+	                        "ref": ref_tag,
+	                    })
+
+	    return list(objects_meta.values())
+
+
+	def assemble_object(main_file: Path, base_dir: Path) -> str:
+	    #=========================================================================
+	    #Собирает полный SQL объекта по его главному файлу и тегам @dbr-ref.
+	    #=========================================================================
+	    content = main_file.read_text(encoding="utf-8")
+	    parts = [content]
+
+	    for line in content.splitlines():
+	        match = re.match(r"^--\s*@dbr-ref:\s*(.+)$", line.strip())
+	        if match:
+	            ref_rel_path = match.group(1).strip()
+	            ref_file = base_dir / ref_rel_path
+	            if ref_file.exists():
+	                parts.append(f"\n-- >>> Включено из {ref_rel_path} >>>\n" + ref_file.read_text(encoding="utf-8"))
+
+	    return "\n".join(parts)
+2. Каркас CLI-утилиты (cli.py)
+Утилита реализует весь ваш жизненный цикл: инициализацию репозитория объектов, создание/накатку/регистрацию задач, сборку релизов и оба сценария исправления (откат или патч поверх).
+	import hashlib
+	import os
+	from pathlib import Path
+	import psycopg
+	from psycopg.rows import dict_row
+	import typer
+	from rich.console import Console
+	from rich.table import Table
+
+	from parser import split_ddl, assemble_object
+
+	app = typer.Typer(help="DBR — Управление миграциями, задачами и релизами PostgreSQL")
+	task_app = typer.Typer(help="Управление задачами разработки")
+	release_app = typer.Typer(help="Управление релизами")
+	obj_app = typer.Typer(help="Работа с эталонными DDL объектов")
+
+	app.add_typer(task_app, name="task")
+	app.add_typer(release_app, name="release")
+	app.add_typer(obj_app, name="object")
+
+	console = Console()
+
+	# Строка подключения берется из переменной окружения или используется дефолтная
+	DB_DSN = os.getenv("DBR_DSN", "postgresql://postgres:postgres@localhost:5432/dev_db")
+	REPO_DIR = Path(os.getenv("DBR_REPO_DIR", "./db_repo"))
+
+
+	def get_conn():
+	    return psycopg.connect(DB_DSN, row_factory=dict_row)
+
+
+	def calc_sha256(text: str) -> str:
+	    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+	# ============================================================================
+	# 1. КОМАНДЫ ОБЪЕКТОВ (Пункт 1.1 - 1.2)
+	# ============================================================================
+
+	@obj_app.command("init-from-dump")
+	def init_from_dump(dump_file: Path = typer.Argument(..., help="Путь к файлу дампа pg_dump -s")):
+	    """Распиливает дамп на атомарные DDL и регистрирует их в dbr_meta."""
+	    objects_dir = REPO_DIR / "objects"
+	    parsed_objects = split_ddl(dump_file, objects_dir)
+
+	    with get_conn() as conn, conn.cursor() as cur:
+	        for obj in parsed_objects:
+	            cur.execute(
+	                """
+	                INSERT INTO dbr_meta.objects (schema_name, object_name, object_type, main_file)
+	                VALUES (%s, %s, %s, %s)
+	                ON CONFLICT (schema_name, object_name, object_type) 
+	                DO UPDATE SET main_file = EXCLUDED.main_file, updated_at = now()
+	                RETURNING object_id
+	                """,
+	                (obj["schema_name"], obj["object_name"], obj["object_type"], obj["main_file"]),
+	            )
+	            obj_id = cur.fetchone()["object_id"]
+
+	            cur.execute("DELETE FROM dbr_meta.object_chunks WHERE object_id = %s", (obj_id,))
+	            for ch in obj["chunks"]:
+	                cur.execute(
+	                    """
+	                    INSERT INTO dbr_meta.object_chunks (object_id, chunk_type, file_path, load_order, ref_comment)
+	                    VALUES (%s, %s, %s, %s, %s)
+	                    """,
+	                    (obj_id, ch["type"], ch["path"], ch["order"], ch["ref"]),
+	                )
+	        conn.commit()
+	    console.print(f"[green]Успешно разобрано и зарегистрировано объектов: {len(parsed_objects)}[/green]")
+
+
+	@obj_app.command("get")
+	def get_full_object(full_name: str = typer.Argument(..., help="Имя объекта в формате schema.name")):
+	    """Собирает полный SQL объекта со всеми ссылками @dbr-ref."""
+	    schema, name = full_name.split(".", 1) if "." in full_name else ("public", full_name)
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute(
+	            "SELECT main_file FROM dbr_meta.objects WHERE schema_name = %s AND object_name = %s",
+	            (schema, name),
+	        )
+	        row = cur.fetchone()
+	        if not row:
+	            console.print(f"[red]Объект {schema}.{name} не найден в реестре.[/red]")
+	            raise typer.Exit(1)
+
+	    full_sql = assemble_object(REPO_DIR / "objects" / row["main_file"], REPO_DIR / "objects")
+	    console.print(full_sql)
+
+
+	# ============================================================================
+	# 2. КОМАНДЫ ЗАДАЧ (Пункты 2 и 4)
+	# ============================================================================
+
+	@task_app.command("new")
+	def task_new(
+	    jira_key: str = typer.Argument(..., help="Код задачи, например PROJ-123"),
+	    jira_url: str = typer.Option(..., "--url", "-u", help="Ссылка на задачу в Jira"),
+	    desc: str = typer.Option("", "--desc", "-d", help="Краткое описание"),
+	):
+	    """Создает шаблон SQL-файла задачи и запись в БД (статус DRAFT)."""
+	    tasks_dir = REPO_DIR / "tasks"
+	    tasks_dir.mkdir(parents=True, exist_ok=True)
+	    file_path = tasks_dir / f"{jira_key}.sql"
+
+	    if file_path.exists():
+	        console.print(f"[red]Файл {file_path} уже существует![/red]")
+	        raise typer.Exit(1)
+
+	    template = f"-- Jira: {jira_url}\n-- Task: {jira_key}\n-- Description: {desc}\n\nBEGIN;\n\n-- Напишите ваш SQL здесь\n\nCOMMIT;\n"
+	    file_path.write_text(template, encoding="utf-8")
+
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute(
+	            """
+	            INSERT INTO dbr_meta.tasks (jira_key, jira_url, description, status)
+	            VALUES (%s, %s, %s, 'DRAFT') RETURNING task_id
+	            """,
+	            (jira_key, jira_url, desc),
+	        )
+	        task_id = cur.fetchone()["task_id"]
+	        conn.commit()
+
+	    console.print(f"[green]Создана задача #{task_id} ({jira_key}). Файл: {file_path}[/green]")
+
+
+	@task_app.command("apply")
+	def task_apply(
+	    jira_key: str = typer.Argument(..., help="Код задачи (PROJ-123)"),
+	    patch: bool = typer.Option(False, "--patch", help="Применить как дополнительный патч (seq_num + 1)"),
+	):
+	    """Накатывает SQL задачи на DEV-базу и переводит в статус TESTING."""
+	    tasks_dir = REPO_DIR / "tasks"
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("SELECT task_id, status FROM dbr_meta.tasks WHERE jira_key = %s AND status <> 'REVERTED'", (jira_key,))
+	        task = cur.fetchone()
+	        if not task:
+	            console.print(f"[red]Активная задача {jira_key} не найдена.[/red]")
+	            raise typer.Exit(1)
+
+	        task_id = task["task_id"]
+	        cur.execute("SELECT COALESCE(MAX(seq_num), 0) AS max_seq FROM dbr_meta.task_scripts WHERE task_id = %s", (task_id,))
+	        max_seq = cur.fetchone()["max_seq"]
+
+	        if patch:
+	            seq_num = max_seq + 1
+	            file_name = f"{jira_key}_fix{seq_num - 1}.sql"
+	        else:
+	            seq_num = 1
+	            file_name = f"{jira_key}.sql"
+
+	        file_path = tasks_dir / file_name
+	        if not file_path.exists():
+	            console.print(f"[red]Не найден файл {file_path}[/red]")
+	            raise typer.Exit(1)
+
+	        sql_content = file_path.read_text(encoding="utf-8")
+	        checksum = calc_sha256(sql_content)
+
+	        # Выполняем SQL самой задачи на DEV
+	        try:
+	            cur.execute(sql_content)
+	        except Exception as e:
+	            conn.rollback()
+	            console.print(f"[bold red]Ошибка выполнения SQL на DEV:[/bold red]\n{e}")
+	            raise typer.Exit(1)
+
+	        # Сохраняем или обновляем скрипт в метаданных
+	        cur.execute(
+	            """
+	            INSERT INTO dbr_meta.task_scripts (task_id, seq_num, file_name, sql_content, checksum, applied_at)
+	            VALUES (%s, %s, %s, %s, %s, now())
+	            ON CONFLICT (task_id, seq_num) 
+	            DO UPDATE SET sql_content = EXCLUDED.sql_content, checksum = EXCLUDED.checksum, applied_at = now()
+	            """,
+	            (task_id, seq_num, file_name, sql_content, checksum),
+	        )
+	        cur.execute("UPDATE dbr_meta.tasks SET status = 'TESTING' WHERE task_id = %s", (task_id,))
+	        conn.commit()
+
+	    console.print(f"[green]Скрипт {file_name} успешно накачен на DEV. Статус задачи: TESTING.[/green]")
+
+
+	@task_app.command("register")
+	def task_register(jira_key: str = typer.Argument(..., help="Код задачи (PROJ-123)")):
+	    """Фиксирует отлаженную задачу в DBR (статус REGISTERED)."""
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("SELECT task_id, status FROM dbr_meta.tasks WHERE jira_key = %s AND status <> 'REVERTED'", (jira_key,))
+	        task = cur.fetchone()
+	        if not task or task["status"] != "TESTING":
+	            console.print("[red]Регистрировать можно только задачу в статусе TESTING (после накатки на DEV).[/red]")
+	            raise typer.Exit(1)
+
+	        cur.execute(
+	            "UPDATE dbr_meta.tasks SET status = 'REGISTERED', registered_at = now() WHERE task_id = %s",
+	            (task["task_id"],),
+	        )
+	        conn.commit()
+	    console.print(f"[bold green]Задача {jira_key} зарегистрирована в DBR и готова к релизу![/bold green]")
+
+
+	@task_app.command("revert")
+	def task_revert(
+	    jira_key: str = typer.Argument(..., help="Код задачи для отмены"),
+	    revert_file: Path = typer.Option(..., "--file", "-f", help="Путь к SQL-файлу, отменяющему задачу"),
+	):
+	    """Вариант 1 (п. 4): Откатывает задачу на DEV, помечает REVERTED и позволяет пересоздать её."""
+	    revert_sql = revert_file.read_text(encoding="utf-8")
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("SELECT task_id FROM dbr_meta.tasks WHERE jira_key = %s AND status <> 'REVERTED'", (jira_key,))
+	        task = cur.fetchone()
+	        if not task:
+	            console.print(f"[red]Активная задача {jira_key} не найдена.[/red]")
+	            raise typer.Exit(1)
+
+	        # Если задача была в DRAFT-релизе, отвязываем её
+	        cur.execute("DELETE FROM dbr_meta.release_tasks WHERE task_id = %s", (task["task_id"],))
+
+	        # Накатываем отменяющий скрипт на DEV
+	        cur.execute(revert_sql)
+
+	        # Помечаем задачу как REVERTED
+	        cur.execute(
+	            "UPDATE dbr_meta.tasks SET status = 'REVERTED', revert_sql = %s WHERE task_id = %s",
+	            (revert_sql, task["task_id"]),
+	        )
+	        conn.commit()
+	    console.print(f"[yellow]Задача {jira_key} отменена (REVERTED). Теперь можно создать её заново через task new.[/yellow]")
+
+
+	# ============================================================================
+	# 3. КОМАНДЫ РЕЛИЗОВ (Пункты 3 и 5)
+	# ============================================================================
+
+	@release_app.command("create")
+	def release_create(
+	    version: str = typer.Argument(..., help="Тег версии, например v1.4.0"),
+	    exclude: list[str] = typer.Option([], "--exclude", "-e", help="Ключи задач Jira, которые НЕ нужно включать"),
+	):
+		#=========================================================================
+		#Собирает релиз из всех свободных зарегистрированных задач (по умолчанию — все).
+		#=========================================================================
+		with get_conn() as conn, conn.cursor() as cur:
+			cur.execute("SELECT * FROM dbr_meta.v_unreleased_tasks ORDER BY registered_at")
+			candidates = [t for t in cur.fetchall() if t["jira_key"] not in exclude]
+			if not candidates:
+				console.print("[yellow]Нет свободных зарегистрированных задач для включения в релиз.[/yellow]")
+				raise typer.Exit(0)
+			cur.execute(
+				"INSERT INTO dbr_meta.releases (version_tag, status) VALUES (%s, 'DRAFT') RETURNING release_id",
+				(version,),
+			)
+			rel_id = cur.fetchone()["release_id"]
+			for order, t in enumerate(candidates, start=1):
+			cur.execute(
+				"INSERT INTO dbr_meta.release_tasks (release_id, task_id, execution_order) VALUES (%s, %s, %s)",
+					(rel_id, t["task_id"], order),
+			)
+			conn.commit()
+
+		table = Table(title=f"Создан релиз {version} (статус: DRAFT)")
+		table.add_column("Порядок", justify="right")
+		table.add_column("Jira Key")
+		table.add_column("Описание")
+		for idx, t in enumerate(candidates, start=1):
+		table.add_row(str(idx), t["jira_key"], t["description"] or "")
+		console.print(table)
+
+	@release_app.command("build")
+	def release_build(
+		version: str = typer.Argument(..., help="Тег версии релиза"),
+		out_file: Path = typer.Option(Path("release.sql"), "--out", "-o", help="Куда сохранить итоговый SQL"),
+		):
+		#=========================================================================
+		#Собирает единый SQL-скрипт релиза с учетом всех задач и их патчей.
+		#=========================================================================
+		with get_conn() as conn, conn.cursor() as cur:
+			cur.execute("SELECT * FROM dbr_meta.v_release_build_plan WHERE version_tag = %s", (version,))
+			rows = cur.fetchall()
+			if not rows:
+				console.print(f"[red]Релиз {version} пуст или не существует.[/red]")
+				raise typer.Exit(1)
+		chunks = [f"-- ==========================================\n-- RELEASE: {version}\n-- ==========================================\n"]
+		for r in rows:
+			chunks.append(
+				f"-- Task: {r['jira_key']} | File: {r['file_name']} (patch #{r['patch_seq']}) | SHA256: {r['checksum']}\n"
+				f"{r['sql_content']}\n"
+			)
+		out_file.write_text("\n".join(chunks), encoding="utf-8")
+		console.print(f"[bold green]Релиз {version} успешно собран в файл: {out_file}[/bold green]")
+
+	@release_app.command("set-status")
+	def release_set_status(
+		version: str = typer.Argument(..., help="Тег версии"),
+		status: str = typer.Argument(..., help="Новый статус: FROZEN, DEPLOYED или CANCELLED"),
+		):
+		#=========================================================================
+		#Меняет статус релиза (триггеры в БД автоматически проверят допустимость перехода).
+		#=========================================================================
+		with get_conn() as conn, conn.cursor() as cur:
+			try:
+				cur.execute(
+					"UPDATE dbr_meta.releases SET status = %s::dbr_meta.release_status WHERE version_tag = %s",
+						(status.upper(), version),
+				)
+				conn.commit()
+				console.print(f"[green]Статус релиза {version} изменен на {status.upper()}[/green]")
+			except Exception as e:
+				conn.rollback()
+				console.print(f"[bold red]Ошибка смены статуса:[/bold red] {e}")
+		if name == "main":
+					app()
+---
+### Как это работает в связке (шпаргалка по командам)
+
+1. **Инициализация базы (п. 1):**
+   bash
+   pg_dump -s postgres://user:pass@localhost/mydb > dump.sql
+   python cli.py object init-from-dump dump.sql
+   # Посмотреть любой объект целиком вместе со ссылками @dbr-ref:
+   python cli.py object get public.orders
+2. Работа с задачей (п. 2):
+	bash
+	python cli.py task new PROJ-101 --url "https://company.ru" --desc "Новая таблица платежей"
+	# Правим db_repo/tasks/PROJ-101.sql, затем накатываем на DEV:
+	python cli.py task apply PROJ-101
+	# После отладки фиксируем в реестре:
+	python cli.py task register PROJ-101
+3. Сборка релиза (п. 3):
+	bash
+	# Включит все зарегистрированные свободные задачи (или исключит указанные через -e):
+	python cli.py release create v1.0.0 -e PROJ-99
+	python cli.py release build v1.0.0 --out dist/v1.0.0.sql
+4. Исправления (п. 4 и 5):
+	• Поверх (патч): создаём db_repo/tasks/PROJ-101_fix1.sql, выполняем python cli.py task apply PROJ-101 --patch — при следующей сборке релиза оба файла склеятся подряд.
+	• С отменой: пишем revert.sql и выполняем python cli.py task revert PROJ-101 -f revert.sql. Если релиз уже переведён в FROZEN или DEPLOYED, триггер protect_task_scripts_trigger в PostgreSQL сам заблокирует оба варианта.
+
+Что имеет смысл доработать дальше (по мере развития)
+
+• Авто-обновление эталонных DDL при task register: сейчас парсер раскладывает первичный дамп, но при регистрации новой задачи PROJ-101 хорошо бы либо обновлять затронутые файлы в objects/ через AST-разбор скрипта задачи, либо снимать точечный pg_dump изменённых таблиц.
+• Транзакционность task apply: если внутри SQL-файла задачи разработчики пишут свои BEGIN; ... COMMIT;, обёртку транзакции на стороне psycopg стоит вынести в явный контроль (conn.autocommit = False).
+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+Cейчас парсер раскладывает первичный дамп, но при регистрации новой задачи PROJ-101 надо обновлять затронутые файлы в objects/ через AST-разбор скрипта задачи
+
+Чтобы обновлять эталонные файлы в objects/ при регистрации задачи (task register), парсер должен уметь работать в инкрементальном режиме: разбирать произвольный миграционный SQL-скрипт задачи через AST (pglast), извлекать затронутые объекты и модифицировать их определения на диске, поддерживая актуальность тегов -- @dbr-ref:.
+Ниже представлена реализация механизма обновления эталонных DDL и его интеграция в parser.py и cli.py.
+
+Как работает AST-синхронизация при регистрации задачи
+
+При разборе скрипта задачи (PROJ-101.sql и всех его патчей PROJ-101_fix*.sql) парсер обрабатывает следующие типы узлов AST:
+1. Создание/замена объектов (CREATE TABLE, CREATE OR REPLACE VIEW/FUNCTION, CREATE INDEX, CREATE TRIGGER):
+	• Записывает актуальный текст CREATE ... в соответствующий файл в objects/.
+	• Для индексов и триггеров дополнительно прописывает -- @dbr-ref: в хвост родительской таблицы (если ссылки ещё нет).
+2. Изменение структуры таблиц (ALTER TABLE):
+	• Добавление ограничений (ADD CONSTRAINT — FK, PK, UNIQUE, CHECK): сохраняет кусок DDL в constraints/schema.table__conname.sql и добавляет ссылку -- @dbr-ref: в файл таблицы.
+	• Удаление ограничений (DROP CONSTRAINT): удаляет файл ограничения и вырезает строку -- @dbr-ref: из файла таблицы.
+	• Изменение колонок (ADD COLUMN, DROP COLUMN, ALTER COLUMN, RENAME COLUMN): парсит текущий файл таблицы tables/schema.table.sql в AST-дерево, программно модифицирует список узлов tableElts (добавляет, удаляет или меняет тип колонки) и пересобирает чистый CREATE TABLE обратно через RawStream(), не затрагивая блок комментариев -- @dbr-ref: в конце файла.
+3. Удаление объектов (DROP TABLE/VIEW/FUNCTION/INDEX/TRIGGER):
+	• Удаляет файлы объекта (и его зависимых чанков), чистит ссылки в родительских таблицах и возвращает сигнал для удаления записи из dbr_meta.objects.
+
+1. Дополнение для parser.py (инкрементальный AST-процессор)
+	Добавьте этот код в конец файла parser.py:
+	python
+	def _append_ref_to_table(out_dir: Path, schema: str, table_name: str, ref_rel_path: str):
+		#===============================================================================
+	    #Добавляет тег -- @dbr-ref в файл таблицы, если его там еще нет.
+	    #===============================================================================
+	    table_file = out_dir / f"tables/{schema}.{sanitize_name(table_name)}.sql"
+	    if not table_file.exists():
+	        return
+
+	    content = table_file.read_text(encoding="utf-8")
+	    ref_tag = f"-- @dbr-ref: {ref_rel_path}"
+	    if ref_tag in content:
+	        return
+
+	    with table_file.open("a", encoding="utf-8") as f:
+	        if "-- Вынесенные зависимости объекта:" not in content:
+	            f.write("\n-- Вынесенные зависимости объекта:\n")
+	        f.write(f"{ref_tag}\n")
+
+
+	def _remove_ref_from_table(out_dir: Path, schema: str, table_name: str, ref_rel_path: str):
+		#===============================================================================
+	    #Удаляет тег -- @dbr-ref из файла таблицы.
+	    #===============================================================================
+	    table_file = out_dir / f"tables/{schema}.{sanitize_name(table_name)}.sql"
+	    if not table_file.exists():
+	        return
+
+	    ref_tag = f"-- @dbr-ref: {ref_rel_path}"
+	    lines = table_file.read_text(encoding="utf-8").splitlines()
+	    new_lines = [line for line in lines if line.strip() != ref_tag]
+	    table_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+	def _apply_column_alter_to_table_file(table_file: Path, cmds: tuple):
+	    #===============================================================================
+	    #Парсит существующий CREATE TABLE в AST, применяет ADD/DROP/ALTER/RENAME COLUMN
+	    #и перезаписывает файл, сохраняя хвост с @dbr-ref.
+	    #===============================================================================
+	    if not table_file.exists():
+	        return
+
+	    raw_text = table_file.read_text(encoding="utf-8")
+	    # Отделяем SQL от блока ссылок в конце файла
+	    split_marker = "-- Вынесенные зависимости объекта:"
+	    if split_marker in raw_text:
+	        sql_part, refs_part = raw_text.split(split_marker, 1)
+	        refs_part = split_marker + refs_part
+	    else:
+	        sql_part, refs_part = raw_text, ""
+
+	    parsed = pglast.parse_sql(sql_part)
+	    create_stmt = parsed[0].stmt
+	    if not isinstance(create_stmt, ast.CreateStmt):
+	        return
+
+	    elts = list(create_stmt.tableElts or [])
+
+	    for cmd in cmds:
+	        # ADD COLUMN
+	        if cmd.subtype == pglast.enums.AlterTableType.AT_AddColumn:
+	            if isinstance(cmd.def_, ast.ColumnDef):
+	                # Заменяем, если колонка с таким именем уже есть (на случай IF NOT EXISTS)
+	                elts = [e for e in elts if not (isinstance(e, ast.ColumnDef) and e.colname == cmd.def_.colname)]
+	                elts.append(cmd.def_)
+
+	        # DROP COLUMN
+	        elif cmd.subtype == pglast.enums.AlterTableType.AT_DropColumn:
+	            elts = [e for e in elts if not (isinstance(e, ast.ColumnDef) and e.colname == cmd.name)]
+
+	        # ALTER COLUMN TYPE
+	        elif cmd.subtype == pglast.enums.AlterTableType.AT_AlterColumnType:
+	            for e in elts:
+	                if isinstance(e, ast.ColumnDef) and e.colname == cmd.name and isinstance(cmd.def_, ast.ColumnDef):
+	                    e.typeName = cmd.def_.typeName
+
+	        # SET / DROP DEFAULT
+	        elif cmd.subtype == pglast.enums.AlterTableType.AT_ColumnDefault:
+	            for e in elts:
+	                if isinstance(e, ast.ColumnDef) and e.colname == cmd.name:
+	                    # Удаляем старый CONSTR_DEFAULT
+	                    constrs = [
+	                        c for c in (e.constraints or [])
+	                        if not (isinstance(c, ast.Constraint) and c.contype == pglast.enums.ConstrType.CONSTR_DEFAULT)
+	                    ]
+	                    if cmd.def_ is not None:
+	                        new_def = ast.Constraint(contype=pglast.enums.ConstrType.CONSTR_DEFAULT, raw_expr=cmd.def_)
+	                        constrs.append(new_def)
+	                    e.constraints = tuple(constrs)
+
+	        # SET / DROP NOT NULL
+	        elif cmd.subtype in (
+	            pglast.enums.AlterTableType.AT_SetNotNull,
+	            pglast.enums.AlterTableType.AT_DropNotNull,
+	        ):
+	            for e in elts:
+	                if isinstance(e, ast.ColumnDef) and e.colname == cmd.name:
+	                    constrs = [
+	                        c for c in (e.constraints or [])
+	                        if not (isinstance(c, ast.Constraint) and c.contype == pglast.enums.ConstrType.CONSTR_NOTNULL)
+	                    ]
+	                    if cmd.subtype == pglast.enums.AlterTableType.AT_SetNotNull:
+	                        constrs.append(ast.Constraint(contype=pglast.enums.ConstrType.CONSTR_NOTNULL))
+	                    e.constraints = tuple(constrs)
+
+	    create_stmt.tableElts = tuple(elts)
+	    updated_sql = RawStream()(create_stmt) + ";\n"
+	    if refs_part:
+	        updated_sql += "\n" + refs_part.lstrip("\n")
+
+	    table_file.write_text(updated_sql, encoding="utf-8")
+
+
+	def apply_task_sql_to_objects(task_sql: str, out_dir: Path) -> list[dict]:
+	    #===============================================================================
+	    #Разбирает SQL-скрипт задачи через AST, обновляет файлы в objects/
+	    #и возвращает список изменений для синхронизации с таблицами dbr_meta.
+	    #===============================================================================
+
+	    parsed = pglast.parse_sql(task_sql)
+	    changes = []  # Список словарей: action ('UPSERT'|'DROP'), schema, name, type, main_file, chunks
+
+	    for raw_stmt in parsed:
+	        stmt = raw_stmt.stmt
+
+	        # Пропускаем управление транзакциями (BEGIN / COMMIT)
+	        if isinstance(stmt, ast.TransactionStmt):
+	            continue
+
+	        stmt_sql = RawStream()(stmt) + ";\n"
+
+	        # 1. CREATE TABLE
+	        if isinstance(stmt, ast.CreateStmt):
+	            schema, name = get_rel_name(stmt.relation)
+	            rel_path = f"tables/{schema}.{sanitize_name(name)}.sql"
+	            target = out_dir / rel_path
+	            target.parent.mkdir(parents=True, exist_ok=True)
+	            target.write_text(stmt_sql, encoding="utf-8")
+
+	            changes.append({
+	                "action": "UPSERT",
+	                "schema_name": schema,
+	                "object_name": name,
+	                "object_type": "TABLE",
+	                "main_file": rel_path,
+	                "chunks": [{"type": "PRIMARY", "path": rel_path, "order": 1, "ref": None}],
+	            })
+
+	        # 2. CREATE [OR REPLACE] VIEW
+	        elif isinstance(stmt, ast.ViewStmt):
+	            schema, name = get_rel_name(stmt.view)
+	            rel_path = f"views/{schema}.{sanitize_name(name)}.sql"
+	            target = out_dir / rel_path
+	            target.parent.mkdir(parents=True, exist_ok=True)
+	            target.write_text(stmt_sql, encoding="utf-8")
+
+	            changes.append({
+	                "action": "UPSERT",
+	                "schema_name": schema,
+	                "object_name": name,
+	                "object_type": "VIEW",
+	                "main_file": rel_path,
+	                "chunks": [{"type": "PRIMARY", "path": rel_path, "order": 1, "ref": None}],
+	            })
+
+	        # 3. CREATE [OR REPLACE] FUNCTION / PROCEDURE
+	        elif isinstance(stmt, ast.CreateFunctionStmt):
+	            names = [n.sval for n in stmt.funcname]
+	            schema = names[0] if len(names) > 1 else "public"
+	            name = names[-1]
+	            # Ищем существующий файл функции по префиксу или создаем новый
+	            func_dir = out_dir / "functions"
+	            func_dir.mkdir(parents=True, exist_ok=True)
+	            existing = list(func_dir.glob(f"{schema}.{sanitize_name(name)}_*.sql"))
+	            if existing:
+	                rel_path = f"functions/{existing[0].name}"
+	            else:
+	                sig_hash = abs(hash(stmt_sql)) % 10000
+	                rel_path = f"functions/{schema}.{sanitize_name(name)}_{sig_hash}.sql"
+
+	            (out_dir / rel_path).write_text(stmt_sql, encoding="utf-8")
+	            changes.append({
+	                "action": "UPSERT",
+	                "schema_name": schema,
+	                "object_name": name,
+	                "object_type": "FUNCTION",
+	                "main_file": rel_path,
+	                "chunks": [{"type": "PRIMARY", "path": rel_path, "order": 1, "ref": None}],
+	            })
+
+	        # 4. CREATE INDEX -> DEPENDENCY к таблице
+	        elif isinstance(stmt, ast.IndexStmt):
+	            schema, table_name = get_rel_name(stmt.relation)
+	            idx_name = stmt.idxname or f"idx_{abs(hash(stmt_sql)) % 10000}"
+	            rel_path = f"indexes/{schema}.{sanitize_name(table_name)}__{sanitize_name(idx_name)}.sql"
+	            target = out_dir / rel_path
+	            target.parent.mkdir(parents=True, exist_ok=True)
+	            target.write_text(stmt_sql, encoding="utf-8")
+
+	            _append_ref_to_table(out_dir, schema, table_name, rel_path)
+	            changes.append({
+	                "action": "ADD_CHUNK",
+	                "schema_name": schema,
+	                "object_name": table_name,
+	                "object_type": "TABLE",
+	                "chunk": {"type": "DEPENDENCY", "path": rel_path, "ref": f"-- @dbr-ref: {rel_path}"},
+	            })
+
+	        # 5. CREATE TRIGGER -> DEPENDENCY к таблице
+	        elif isinstance(stmt, ast.CreateTrigStmt):
+	            schema, table_name = get_rel_name(stmt.relation)
+	            trig_name = stmt.trigname
+	            rel_path = f"triggers/{schema}.{sanitize_name(table_name)}__{sanitize_name(trig_name)}.sql"
+	            target = out_dir / rel_path
+	            target.parent.mkdir(parents=True, exist_ok=True)
+	            target.write_text(stmt_sql, encoding="utf-8")
+
+	            _append_ref_to_table(out_dir, schema, table_name, rel_path)
+	            changes.append({
+	                "action": "ADD_CHUNK",
+	                "schema_name": schema,
+	                "object_name": table_name,
+	                "object_type": "TABLE",
+	                "chunk": {"type": "DEPENDENCY", "path": rel_path, "ref": f"-- @dbr-ref: {rel_path}"},
+	            })
+
+	        # 6. ALTER TABLE (колонки и ограничения)
+	        elif isinstance(stmt, ast.AlterTableStmt):
+	            schema, table_name = get_rel_name(stmt.relation)
+	            table_file = out_dir / f"tables/{schema}.{sanitize_name(table_name)}.sql"
+	            col_cmds = []
+
+	            for cmd in stmt.cmds:
+	                # Добавление ограничения (FK, PK, UNIQUE, CHECK) -> выносим в constraints/
+	                if cmd.subtype == pglast.enums.AlterTableType.AT_AddConstraint and isinstance(cmd.def_, ast.Constraint):
+						con_name = cmd.def_.conname or f"con_{abs(hash(stmt_sql)) % 10000}"
+						rel_path = f"constraints/{schema}.{sanitize_name(table_name)}__{sanitize_name(con_name)}.sql"
+						target = out_dir / rel_path
+						target.parent.mkdir(parents=True, exist_ok=True)
+						# Формируем чистый одиночный ALTER TABLE для этого ограничения
+						single_alter = ast.AlterTableStmt(relation=stmt.relation, cmds=(cmd,), objtype=stmt.objtype)
+						target.write_text(RawStream()(single_alter) + ";\n", encoding="utf-8")
+						_append_ref_to_table(out_dir, schema, table_name, rel_path)
+						changes.append({
+							"action": "ADD_CHUNK",
+							"schema_name": schema,
+							"object_name": table_name,
+							"object_type": "TABLE",
+							"chunk": {"type": "DEPENDENCY", "path": rel_path, "ref": f"-- @dbr-ref: {rel_path}"},
+						})
+					# Удаление ограничения
+					elif cmd.subtype == pglast.enums.AlterTableType.AT_DropConstraint:
+						con_name = cmd.name
+						rel_path = f"constraints/{schema}.{sanitize_name(table_name)}__{sanitize_name(con_name)}.sql"
+						target = out_dir / rel_path
+						if target.exists():
+							target.unlink()
+							_remove_ref_from_table(out_dir, schema, table_name, rel_path)
+							changes.append({
+								"action": "DROP_CHUNK",
+								"schema_name": schema,
+								"object_name": table_name,
+								"object_type": "TABLE",
+								"path": rel_path,
+							})
+					# Модификации колонок накапливаем для AST-пересборки CREATE TABLE
+					else:
+						col_cmds.append(cmd)
+						if col_cmds:
+							_apply_column_alter_to_table_file(table_file, tuple(col_cmds))
+							changes.append({
+								"action": "ALTER_TABLE",
+								"schema_name": schema,
+								"object_name": table_name,
+								"object_type": "TABLE",
+							})
+			# 7. DROP TABLE / VIEW / INDEX / TRIGGER
+			elif isinstance(stmt, ast.DropStmt):
+				for obj in stmt.objects:
+					if isinstance(obj, tuple):
+						names = [n.sval for n in obj]
+						schema = names[0] if len(names) > 1 else "public"
+						name = names[-1]
+					if stmt.removeType == pglast.enums.ObjectType.OBJECT_TABLE:
+						main_f = out_dir / f"tables/{schema}.{sanitize_name(name)}.sql"
+					if main_f.exists():
+						main_f.unlink()
+						changes.append({"action": "DROP", "schema_name": schema, "object_name": name, "object_type": "TABLE"})
+					elif stmt.removeType == pglast.enums.ObjectType.OBJECT_VIEW:
+						main_f = out_dir / f"views/{schema}.{sanitize_name(name)}.sql"
+					if main_f.exists():
+						main_f.unlink()
+						changes.append({"action": "DROP", "schema_name": schema, "object_name": name, "object_type": "VIEW"})
+					elif stmt.removeType == pglast.enums.ObjectType.OBJECT_INDEX:
+						for f in (out_dir / "indexes").glob(f"{schema}.*{sanitize_name(name)}.sql"):
+							table_part = f.name.split("")[0].split(".", 1)[1]
+							rel_path = f"indexes/{f.name}"
+							f.unlink()
+				_remove_ref_from_table(out_dir, schema, table_part, rel_path)
+				changes.append({
+					"action": "DROP_CHUNK",
+					"schema_name": schema,
+					"object_name": table_part,
+					"object_type": "TABLE",
+					"path": rel_path,
+					})
+		return changes
+	---
+2. Обновление функции `task_register` в `cli.py`
+	Теперь при вызове `dbr task register PROJ-101` утилита собирает все скрипты задачи (основной + патчи в порядке `seq_num`), 
+	пропускает их через `apply_task_sql_to_objects`, обновляет файлы в `objects/`, 
+	синхронизирует метаданные (`dbr_meta.objects`, `dbr_meta.object_chunks`) и заполняет таблицу связей `dbr_meta.task_object_links`.
+	Замените функцию `task_register` и импорт в `cli.py`:
+
+	```python
+	# В начале cli.py обновите импорт:
+	from parser import split_ddl, assemble_object, apply_task_sql_to_objects
+
+	@task_app.command("register")
+	def task_register(jira_key: str = typer.Argument(..., help="Код задачи (PROJ-123)")):
+		#===============================================================================
+	    #Фиксирует отлаженную задачу в DBR, обновляет эталонные DDL в objects/ и связи в БД.
+	    #===============================================================================
+	    objects_dir = REPO_DIR / "objects"
+
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("SELECT task_id, status FROM dbr_meta.tasks WHERE jira_key = %s AND status <> 'REVERTED'", (jira_key,))
+	        task = cur.fetchone()
+	        if not task or task["status"] != "TESTING":
+	            console.print("[red]Регистрировать можно только задачу в статусе TESTING (после накатки на DEV).[/red]")
+	            raise typer.Exit(1)
+
+	        task_id = task["task_id"]
+
+	        # Забираем основной скрипт и все патчи задачи по порядку
+	        cur.execute(
+	            "SELECT seq_num, file_name, sql_content FROM dbr_meta.task_scripts WHERE task_id = %s ORDER BY seq_num",
+	            (task_id,),
+	        )
+	        scripts = cur.fetchall()
+
+	        all_changes = []
+	        for sc in scripts:
+	            changes = apply_task_sql_to_objects(sc["sql_content"], objects_dir)
+	            all_changes.extend(changes)
+
+	        # Синхронизируем изменения с таблицами dbr_meta.objects, object_chunks и task_object_links
+	        for ch in all_changes:
+	            if ch["action"] == "UPSERT":
+	                cur.execute(
+	                    """
+	                    INSERT INTO dbr_meta.objects (schema_name, object_name, object_type, main_file)
+	                    VALUES (%s, %s, %s, %s)
+	                    ON CONFLICT (schema_name, object_name, object_type)
+	                    DO UPDATE SET main_file = EXCLUDED.main_file, updated_at = now()
+	                    RETURNING object_id
+	                    """,
+	                    (ch["schema_name"], ch["object_name"], ch["object_type"], ch["main_file"]),
+	                )
+	                obj_id = cur.fetchone()["object_id"]
+
+	                cur.execute("DELETE FROM dbr_meta.object_chunks WHERE object_id = %s", (obj_id,))
+	                for chunk in ch["chunks"]:
+	                    cur.execute(
+	                        """
+	                        INSERT INTO dbr_meta.object_chunks (object_id, chunk_type, file_path, load_order, ref_comment)
+	                        VALUES (%s, %s, %s, %s, %s)
+	                        """,
+	                        (obj_id, chunk["type"], chunk["path"], chunk["order"], chunk["ref"]),
+	                    )
+
+	                cur.execute(
+	                    """
+	                    INSERT INTO dbr_meta.task_object_links (task_id, object_id, action_type)
+	                    VALUES (%s, %s, 'CREATE')
+	                    ON CONFLICT (task_id, object_id) DO UPDATE SET action_type = 'CREATE'
+	                    """,
+	                    (task_id, obj_id),
+	                )
+
+	            elif ch["action"] == "ADD_CHUNK":
+	                cur.execute(
+	                    "SELECT object_id FROM dbr_meta.objects WHERE schema_name = %s AND object_name = %s AND object_type = %s",
+	                    (ch["schema_name"], ch["object_name"], ch["object_type"]),
+	                )
+	                row = cur.fetchone()
+	                if row:
+	                    obj_id = row["object_id"]
+	                    cur.execute("SELECT COALESCE(MAX(load_order), 1) + 1 AS next_ord FROM dbr_meta.object_chunks WHERE object_id = %s", (obj_id,))
+	                    next_ord = cur.fetchone()["next_ord"]
+	                    chunk = ch["chunk"]
+	                    cur.execute(
+	                        """
+	                        INSERT INTO dbr_meta.object_chunks (object_id, chunk_type, file_path, load_order, ref_comment)
+	                        VALUES (%s, %s, %s, %s, %s)
+	                        ON CONFLICT (object_id, file_path) DO NOTHING
+	                        """,
+	                        (obj_id, chunk["type"], chunk["path"], next_ord, chunk["ref"]),
+	                    )
+	                    cur.execute(
+	                        """
+	                        INSERT INTO dbr_meta.task_object_links (task_id, object_id, action_type)
+	                        VALUES (%s, %s, 'ALTER')
+	                        ON CONFLICT (task_id, object_id) DO NOTHING
+	                        """,
+	                        (task_id, obj_id),
+	                    )
+
+	            elif ch["action"] == "DROP_CHUNK":
+	                cur.execute(
+	                    "SELECT object_id FROM dbr_meta.objects WHERE schema_name = %s AND object_name = %s AND object_type = %s",
+	                    (ch["schema_name"], ch["object_name"], ch["object_type"]),
+	                )
+	                row = cur.fetchone()
+	                if row:
+	                    cur.execute(
+	                        "DELETE FROM dbr_meta.object_chunks WHERE object_id = %s AND file_path = %s",
+	                        (row["object_id"], ch["path"]),
+	                    )
+
+	            elif ch["action"] == "ALTER_TABLE":
+	                cur.execute(
+	                    "SELECT object_id FROM dbr_meta.objects WHERE schema_name = %s AND object_name = %s AND object_type = 'TABLE'",
+	                    (ch["schema_name"], ch["object_name"]),
+	                )
+	                row = cur.fetchone()
+	                if row:
+	                    cur.execute("UPDATE dbr_meta.objects SET updated_at = now() WHERE object_id = %s", (row["object_id"],))
+	                    cur.execute(
+	                        """
+	                        INSERT INTO dbr_meta.task_object_links (task_id, object_id, action_type)
+	                        VALUES (%s, %s, 'ALTER')
+	                        ON CONFLICT (task_id, object_id) DO NOTHING
+	                        """,
+	                        (task_id, row["object_id"]),
+	                    )
+
+	            elif ch["action"] == "DROP":
+	                cur.execute(
+	                    "DELETE FROM dbr_meta.objects WHERE schema_name = %s AND object_name = %s AND object_type = %s",
+	                    (ch["schema_name"], ch["object_name"], ch["object_type"]),
+	                )
+
+	        # Переводим задачу в статус REGISTERED
+	        cur.execute(
+	            "UPDATE dbr_meta.tasks SET status = 'REGISTERED', registered_at = now() WHERE task_id = %s",
+	            (task_id,),
+	        )
+	        conn.commit()
+
+	    console.print(f"[bold green]Задача {jira_key} зарегистрирована! Обновлено объектов/связей: {len(all_changes)}[/bold green]")
+
+Что стоит учитывать при работе с AST-синхронизацией
+
+• Порядок операций при task revert: если вы отменяете уже зарегистрированную задачу (task revert), отменяющий скрипт revert.sql также можно прогнать через apply_task_sql_to_objects(revert_sql, objects_dir), чтобы откатить изменения и в эталонных файлах objects/ (или же использовать git checkout для каталога objects/, если db_repo находится под Git).
+• Сложные перегрузки функций: при CREATE OR REPLACE FUNCTION с одинаковым именем, но разными аргументами, текущий поиск по маске schema.name_*.sql берёт первый совпавший файл. Если у вас активно используются перегруженные функции с одинаковым именем в одной схеме, хэш лучше считать не от всего stmt_sql, а строго от списка типов входных параметров (stmt.parameters).
+
+Миграционные скрипты содержат не только изменение структуры базы, но и манипуляции с данными. В данной задаче при отмене скрипта надо учитывать также и необходимую отмену изменения данных и эти изменения должны присутствовать в SQL релиза. Но при этом они не должны учитываться при генерации DDL базы!
+=======================================================================================================================================================
+Я бы хотел иметь явный блок по откату данных, который разработчик должен написать сам, если данные потребовалось откатить.
+
+Явный блок -- @dbr-down прямо в файле задачи (PROJ-101.sql) — отличный выбор. Разработчик сам отвечает за бизнес-логику отката данных (например, специфический DELETE или восстановление значений в справочниках), а CLI-утилита автоматически разделяет скрипт на накатку (UP) и откат (DOWN), проверяя наличие отката при наличии DML.
+Ниже представлена готовая реализация этого механизма для SQL-схемы, parser.py и cli.py.
+
+1. Формат файла задачи (PROJ-101.sql)
+	При создании задачи через dbr task new генерируется файл с двумя четкими секциями. Все, что выше маркера -- @dbr-down, идет в релиз. Все, что ниже — используется только при откате (task revert):
+	sql
+	-- Jira: https://company.ru
+	-- Task: PROJ-101
+	-- Description: Добавление нового статуса и колонки в заказы
+
+	-- @dbr-up
+	ALTER TABLE public.orders ADD COLUMN priority int DEFAULT 0;
+	INSERT INTO public.order_statuses (code, title) VALUES ('ARCHIVED', 'В архиве');
+
+	-- @dbr-down
+	DELETE FROM public.order_statuses WHERE code = 'ARCHIVED';
+	ALTER TABLE public.orders DROP COLUMN priority;
+	Use code with caution.
+2. Дополнение для parser.py (разделение UP / DOWN и проверка DML)
+	Добавьте эти функции в parser.py. Они извлекают оба блока и проверяют через AST, есть ли в UP-секции изменения данных (INSERT, UPDATE, DELETE и т.д.), чтобы предупредить или заблокировать регистрацию, если разработчик забыл написать блок отката данных:
+	python
+	DML_NODES = (
+	    ast.InsertStmt,
+	    ast.UpdateStmt,
+	    ast.DeleteStmt,
+	    ast.MergeStmt,
+	    ast.CopyStmt,
+	    ast.TruncateStmt,
+	    ast.CallStmt,
+	)
+
+
+	def split_task_sections(file_content: str) -> tuple[str, str]:
+	    #===============================================================================
+	    #Разделяет SQL-файл задачи на секции UP и DOWN по маркеру '-- @dbr-down'.
+	    #Возвращает кортеж (up_sql, down_sql).
+	    #===============================================================================
+	    marker = "-- @dbr-down"
+	    if marker in file_content:
+	        up_part, down_part = file_content.split(marker, 1)
+	        return up_part.strip(), down_part.strip()
+	    return file_content.strip(), ""
+
+
+	def analyze_sql_composition(sql_text: str) -> dict:
+	    #===============================================================================
+	    #Проверяет через AST, содержит ли SQL-блок DDL и/или DML операторы.
+	    #===============================================================================
+	    if not sql_text.strip():
+	        return {"has_ddl": False, "has_dml": False}
+
+	    parsed = pglast.parse_sql(sql_text)
+	    has_ddl = False
+	    has_dml = False
+
+	    for raw_stmt in parsed:
+	        stmt = raw_stmt.stmt
+	        if isinstance(stmt, ast.TransactionStmt):
+	            continue
+	        if isinstance(stmt, DML_NODES):
+	            has_dml = True
+	        else:
+	            has_ddl = True
+
+	    return {"has_ddl": has_ddl, "has_dml": has_dml}
+3. Обновление SQL-схемы dbr_meta
+	Добавьте колонку down_sql_content в таблицу dbr_meta.task_scripts, чтобы откат хранился для каждого скрипта и патча (seq_num = 1, 2...):
+	sql
+	ALTER TABLE dbr_meta.task_scripts 
+	    ADD COLUMN IF NOT EXISTS down_sql_content TEXT;
+	Use code with caution.
+4. Обновление команд в cli.py
+	Обновите импорт и функции task_new, task_apply, task_register и task_revert в cli.py:
+	python
+	from parser import (
+	    split_ddl,
+	    assemble_object,
+	    apply_task_sql_to_objects,
+	    split_task_sections,
+	    analyze_sql_composition,
+	)
+
+
+	@task_app.command("new")
+	def task_new(
+	    jira_key: str = typer.Argument(..., help="Код задачи, например PROJ-123"),
+	    jira_url: str = typer.Option(..., "--url", "-u", help="Ссылка на задачу в Jira"),
+	    desc: str = typer.Option("", "--desc", "-d", help="Краткое описание"),
+	):
+	    #===============================================================================
+	    #Создает шаблон SQL-файла задачи с секциями @dbr-up и @dbr-down.
+	    #===============================================================================
+	    tasks_dir = REPO_DIR / "tasks"
+	    tasks_dir.mkdir(parents=True, exist_ok=True)
+	    file_path = tasks_dir / f"{jira_key}.sql"
+
+	    if file_path.exists():
+	        console.print(f"[red]Файл {file_path} уже существует![/red]")
+	        raise typer.Exit(1)
+
+	    template = (
+	        f"-- Jira: {jira_url}\n"
+	        f"-- Task: {jira_key}\n"
+	        f"-- Description: {desc}\n\n"
+	        f"-- @dbr-up\n"
+	        f"-- Напишите здесь DDL и DML для накатки в релиз\n\n\n"
+	        f"-- @dbr-down\n"
+	        f"-- Напишите здесь явный откат структуры и данных (выполняется при task revert)\n"
+	    )
+	    file_path.write_text(template, encoding="utf-8")
+
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute(
+	            """
+	            INSERT INTO dbr_meta.tasks (jira_key, jira_url, description, status)
+	            VALUES (%s, %s, %s, 'DRAFT') RETURNING task_id
+	            """,
+	            (jira_key, jira_url, desc),
+	        )
+	        task_id = cur.fetchone()["task_id"]
+	        conn.commit()
+
+	    console.print(f"[green]Создана задача #{task_id} ({jira_key}). Файл: {file_path}[/green]")
+
+
+	@task_app.command("apply")
+	def task_apply(
+	    jira_key: str = typer.Argument(..., help="Код задачи (PROJ-123)"),
+	    patch: bool = typer.Option(False, "--patch", help="Применить как дополнительный патч (seq_num + 1)"),
+	):
+	    #===============================================================================
+	    #Накатывает только секцию @dbr-up на DEV-базу и сохраняет @dbr-down.
+	    #===============================================================================
+	    tasks_dir = REPO_DIR / "tasks"
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("SELECT task_id FROM dbr_meta.tasks WHERE jira_key = %s AND status <> 'REVERTED'", (jira_key,))
+	        task = cur.fetchone()
+	        if not task:
+	            console.print(f"[red]Активная задача {jira_key} не найдена.[/red]")
+	            raise typer.Exit(1)
+
+	        task_id = task["task_id"]
+	        cur.execute("SELECT COALESCE(MAX(seq_num), 0) AS max_seq FROM dbr_meta.task_scripts WHERE task_id = %s", (task_id,))
+	        max_seq = cur.fetchone()["max_seq"]
+
+	        if patch:
+	            seq_num = max_seq + 1
+	            file_name = f"{jira_key}_fix{seq_num - 1}.sql"
+	        else:
+	            seq_num = 1
+	            file_name = f"{jira_key}.sql"
+
+	        file_path = tasks_dir / file_name
+	        if not file_path.exists():
+	            console.print(f"[red]Не найден файл {file_path}[/red]")
+	            raise typer.Exit(1)
+
+	        raw_content = file_path.read_text(encoding="utf-8")
+	        up_sql, down_sql = split_task_sections(raw_content)
+
+	        if not up_sql:
+	            console.print("[red]Секция @dbr-up пуста! Нечего накатывать.[/red]")
+	            raise typer.Exit(1)
+
+	        # Накатываем на DEV только UP-часть
+	        try:
+	            cur.execute(up_sql)
+	        except Exception as e:
+	            conn.rollback()
+	            console.print(f"[bold red]Ошибка выполнения @dbr-up на DEV:[/bold red]\n{e}")
+	            raise typer.Exit(1)
+
+	        checksum = calc_sha256(up_sql)
+	        cur.execute(
+	            """
+	            INSERT INTO dbr_meta.task_scripts (task_id, seq_num, file_name, sql_content, down_sql_content, checksum, applied_at)
+	            VALUES (%s, %s, %s, %s, %s, %s, now())
+	            ON CONFLICT (task_id, seq_num) 
+	            DO UPDATE SET 
+	                sql_content = EXCLUDED.sql_content, 
+	                down_sql_content = EXCLUDED.down_sql_content,
+	                checksum = EXCLUDED.checksum, 
+	                applied_at = now()
+	            """,
+	            (task_id, seq_num, file_name, up_sql, down_sql, checksum),
+	        )
+	        cur.execute("UPDATE dbr_meta.tasks SET status = 'TESTING' WHERE task_id = %s", (task_id,))
+	        conn.commit()
+
+	    console.print(f"[green]Скрипт {file_name} (@dbr-up) накачен на DEV. Статус: TESTING.[/green]")
+
+
+	@task_app.command("register")
+	def task_register(
+	    jira_key: str = typer.Argument(..., help="Код задачи (PROJ-123)"),
+	    force: bool = typer.Option(False, "--force", help="Зарегистрировать даже если для DML не написан блок @dbr-down"),
+	):
+		#===============================================================================
+	    #Фиксирует задачу в DBR, проверяет наличие отката для DML и обновляет эталонные DDL (без DML).
+	    #===============================================================================
+	    objects_dir = REPO_DIR / "objects"
+
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("SELECT task_id, status FROM dbr_meta.tasks WHERE jira_key = %s AND status <> 'REVERTED'", (jira_key,))
+	        task = cur.fetchone()
+	        if not task or task["status"] != "TESTING":
+	            console.print("[red]Регистрировать можно только задачу в статусе TESTING.[/red]")
+	            raise typer.Exit(1)
+
+	        task_id = task["task_id"]
+	        cur.execute(
+	            "SELECT seq_num, file_name, sql_content, down_sql_content FROM dbr_meta.task_scripts WHERE task_id = %s ORDER BY seq_num",
+	            (task_id,),
+	        )
+	        scripts = cur.fetchall()
+
+	        # 1. Проверяем, что для скриптов с DML написан блок @dbr-down
+	        for sc in scripts:
+	            comp = analyze_sql_composition(sc["sql_content"])
+	            has_down = bool(sc["down_sql_content"] and sc["down_sql_content"].strip())
+	            if comp["has_dml"] and not has_down and not force:
+	                console.print(
+	                    f"[bold red]Блокировка регистрации:[/bold red] файл {sc['file_name']} содержит изменение данных (DML), "
+	                    f"но блок [yellow]-- @dbr-down[/yellow] пуст.\n"
+	                    f"Напишите откат данных в файле и выполните [cyan]task apply[/cyan] (или используйте --force)."
+	                )
+	                raise typer.Exit(1)
+
+	        # 2. Обновляем эталонные DDL в objects/ (DML автоматически игнорируется парсером)
+	        all_changes = []
+	        for sc in scripts:
+	            changes = apply_task_sql_to_objects(sc["sql_content"], objects_dir)
+	            all_changes.extend(changes)
+
+	        # (Здесь выполняется блок синхронизации all_changes с таблицами dbr_meta.objects / object_chunks)
+
+	        cur.execute(
+	            "UPDATE dbr_meta.tasks SET status = 'REGISTERED', registered_at = now() WHERE task_id = %s",
+	            (task_id,),
+	        )
+	        conn.commit()
+
+	    console.print(f"[bold green]Задача {jira_key} зарегистрирована в DBR![/bold green]")
+
+
+	@task_app.command("revert")
+	def task_revert(
+	    jira_key: str = typer.Argument(..., help="Код задачи для отмены"),
+	    override_file: Path = typer.Option(None, "--file", "-f", help="Опционально: внешний файл отката вместо @dbr-down"),
+	):
+		#===============================================================================
+	    #Откатывает задачу на DEV в обратном порядке патчей, восстанавливает objects/ и помечает REVERTED.
+	    #===============================================================================
+	    with get_conn() as conn, conn.cursor() as cur:
+	        cur.execute("SELECT task_id FROM dbr_meta.tasks WHERE jira_key = %s AND status <> 'REVERTED'", (jira_key,))
+	        task = cur.fetchone()
+	        if not task:
+	            console.print(f"[red]Активная задача {jira_key} не найдена.[/red]")
+	            raise typer.Exit(1)
+
+	        task_id = task["task_id"]
+
+	        if override_file:
+	            full_revert_sql = override_file.read_text(encoding="utf-8")
+	        else:
+	            # Собираем блоки @dbr-down в ОБРАТНОМ порядке (сначала фиксы, потом основной скрипт)
+	            cur.execute(
+	                "SELECT file_name, down_sql_content FROM dbr_meta.task_scripts WHERE task_id = %s ORDER BY seq_num DESC",
+	                (task_id,),
+	            )
+	            scripts = cur.fetchall()
+	            down_blocks = [s["down_sql_content"] for s in scripts if s["down_sql_content"] and s["down_sql_content"].strip()]
+
+	            if not down_blocks:
+	                console.print(f"[red]У задачи {jira_key} нет заполненных секций @dbr-down. Укажите внешний файл через --file.[/red]")
+	                raise typer.Exit(1)
+
+	            full_revert_sql = "\n\n".join(down_blocks)
+
+	        # 1. Отвязываем от DRAFT-релиза (если задача в нем была, триггер проверит статус релиза)
+	        cur.execute("DELETE FROM dbr_meta.release_tasks WHERE task_id = %s", (task_id,))
+
+	        # 2. Выполняем откат (и DDL, и DML) на DEV-базу
+	        try:
+	            cur.execute(full_revert_sql)
+	        except Exception as e:
+	            conn.rollback()
+	            console.print(f"[bold red]Ошибка выполнения скрипта отката на DEV:[/bold red]\n{e}")
+	            raise typer.Exit(1)
+
+	        # 3. Откатываем изменения в эталонных DDL-файлах objects/ (DML при этом игнорируется)
+	        apply_task_sql_to_objects(full_revert_sql, REPO_DIR / "objects")
+
+	        # 4. Помечаем задачу как REVERTED
+	        cur.execute(
+	            "UPDATE dbr_meta.tasks SET status = 'REVERTED', revert_sql = %s WHERE task_id = %s",
+	            (full_revert_sql, task_id),
+	        )
+	        conn.commit()
+
+	    console.print(f"[yellow]Задача {jira_key} полностью отменена (структура и данные на DEV восстановлены).[/yellow]")
+
+Что это дает на практике
+
+• В релиз (release build) попадает исключительно sql_content (секция @dbr-up, содержащая и DDL, и DML). Никаких комментариев или кода отката в продакшн-скрипт не просочится.
+• В эталоны схемы (objects/) попадает только DDL из @dbr-up — весь DML отсекается AST-парсером.
+• Защита от забывчивости: если разработчик написал UPDATE или INSERT, но оставил -- @dbr-down пустым, task register остановит регистрацию и напомнит описать откат данных.
+• Умный порядок отката: если у задачи были патчи (PROJ-101.sql, PROJ-101_fix1.sql, PROJ-101_fix2.sql), команда task revert выполнит их секции @dbr-down строго в обратном порядке (fix2 -> fix1 -> основной).
+==============================================================================================================================================================================
+Надо также учесть возможность наличия одинаковых постгрес функций с разными параметрами. В этом случае надо выдавать предупреждение и отказываться работать с такими функциями
+Чтобы гарантированно защитить систему от перегруженных функций (когда в одной схеме существуют несколько функций с одинаковым именем, но разными сигнатурами параметров), проверку нужно поставить на двух рубежах:
+1. При первичной инициализации из дампа (split_ddl): если в дампе найдены две функции с одинаковым schema.funcname, парсер выбрасывает ошибку с перечислением конфликтующих функций и останавливает процесс, не создавая неоднозначных файлов.
+2. При обработке миграции задачи (apply_task_sql_to_objects): если в скрипте задачи встречается CREATE [OR REPLACE] FUNCTION/PROCEDURE (или DROP FUNCTION/PROCEDURE) с именем, для которого в этой схеме уже существует более одной функции (в самом скрипте или уже в каталоге objects/functions/), парсер выдаёт чёткое предупреждение и отказывается выполнять операцию.
+Ниже приведены обновления для parser.py и cli.py.
+
+1. Обновление parser.py (детектор перегруженных функций)
+	Добавьте специализированное исключение OverloadedFunctionError и вспомогательную функцию проверки в parser.py:
+	python
+	class OverloadedFunctionError(Exception):
+		#===============================================================================
+	    #Исключение при обнаружении функций с одинаковым именем и разными параметрами.
+	    #===============================================================================
+	    pass
+
+	def _extract_func_identity(stmt: ast.CreateFunctionStmt) -> tuple[str, str, str]:
+	    #===============================================================================
+	    #Извлекает (schema, func_name, readable_signature) из узла CreateFunctionStmt.
+	    #===============================================================================
+	    names = [n.sval for n in stmt.funcname]
+	    schema = names[0] if len(names) > 1 else "public"
+	    name = names[-1]
+
+	    # Собираем читаемую сигнатуру аргументов для информативного сообщения об ошибке
+	    params = []
+	    for p in (stmt.parameters or []):
+	        if isinstance(p, ast.FunctionParameter):
+	            p_type = RawStream()(p.argType) if p.argType else "unknown"
+	            p_name = f"{p.name} " if p.name else ""
+	            params.append(f"{p_name}{p_type}")
+	    sig = f"{schema}.{name}({', '.join(params)})"
+	    return schema, name, sig
+А. Защита в split_ddl (при распиле первичного дампа)
+	Внутри split_ddl вместо генерации хэша от сигнатуры сохраняем функции строго по имени functions/{schema}.{name}.sql, предварительно проверяя дубликаты:
+	python
+	        # 3. Функции и процедуры (с запретом на перегрузки)
+	        elif isinstance(stmt, ast.CreateFunctionStmt):
+	            schema, name, sig = _extract_func_identity(stmt)
+	            key = (schema, name, "FUNCTION")
+
+	            if key in objects_meta:
+	                prev_sig = objects_meta[key]["_sig"]
+	                raise OverloadedFunctionError(
+	                    f"Обнаружены перегруженные функции с именем '{schema}.{name}':\n"
+	                    f"  1) {prev_sig}\n"
+	                    f"  2) {sig}\n"
+	                    f"Работа с функциями с одинаковым именем и разными параметрами запрещена."
+	                )
+
+	            rel_path = f"functions/{schema}.{sanitize_name(name)}.sql"
+	            target_file = out_dir / rel_path
+	            target_file.parent.mkdir(parents=True, exist_ok=True)
+	            target_file.write_text(stmt_sql, encoding="utf-8")
+
+	            objects_meta[key] = {
+	                "schema_name": schema,
+	                "object_name": name,
+	                "object_type": "FUNCTION",
+	                "main_file": rel_path,
+	                "_sig": sig,
+	                "chunks": [{"type": "PRIMARY", "path": rel_path, "order": 1, "ref": None}],
+	            }
+Б. Защита в apply_task_sql_to_objects (при регистрации/откате задачи)
+	При разборе скрипта задачи проверяем, что ни внутри самого скрипта нет двух одноименных функций, ни в objects/functions/ не лежит функция с таким же именем, но другой сигнатурой:
+	python
+	        # 3. CREATE [OR REPLACE] FUNCTION / PROCEDURE (с проверкой на перегрузку)
+	        elif isinstance(stmt, ast.CreateFunctionStmt):
+	            schema, name, new_sig = _extract_func_identity(stmt)
+	            rel_path = f"functions/{schema}.{sanitize_name(name)}.sql"
+	            target_file = out_dir / rel_path
+	            target_file.parent.mkdir(parents=True, exist_ok=True)
+
+	            # Проверяем, нет ли уже в этом же скрипте другой версии этой функции
+	            if any(
+	                c["object_type"] == "FUNCTION"
+	                and c["schema_name"] == schema
+	                and c["object_name"] == name
+	                for c in changes
+	            ):
+	                raise OverloadedFunctionError(
+	                    f"В одном скрипте определены несколько функций '{schema}.{name}' с разными параметрами ({new_sig}). "
+	                    f"Операция отклонена."
+	                )
+
+	            # Если файл функции уже существует в эталонах — сверяем сигнатуру параметров
+	            if target_file.exists():
+	                existing_parsed = pglast.parse_sql(target_file.read_text(encoding="utf-8"))
+	                if existing_parsed and isinstance(existing_parsed[0].stmt, ast.CreateFunctionStmt):
+	                    _, _, old_sig = _extract_func_identity(existing_parsed[0].stmt)
+	                    if old_sig != new_sig:
+	                        raise OverloadedFunctionError(
+	                            f"Конфликт перегрузки функции '{schema}.{name}'!\n"
+	                            f"  В эталоне уже есть: {old_sig}\n"
+	                            f"  В задаче передана:  {new_sig}\n"
+	                            f"DBR не поддерживает функции с одинаковым именем и разными параметрами."
+	                        )
+
+	            target_file.write_text(stmt_sql, encoding="utf-8")
+	            changes.append({
+	                "action": "UPSERT",
+	                "schema_name": schema,
+	                "object_name": name,
+	                "object_type": "FUNCTION",
+	                "main_file": rel_path,
+	                "chunks": [{"type": "PRIMARY", "path": rel_path, "order": 1, "ref": None}],
+	            })
+(Также в DropStmt внутри apply_task_sql_to_objects добавьте обработку OBJECT_FUNCTION и OBJECT_PROCEDURE по пути functions/{schema}.{sanitize_name(name)}.sql.)
+2. Обработка в cli.py (вывод предупреждения и отказ от работы)
+	Чтобы пользователь получал понятное предупреждение в терминале вместо трассировки Python, оберните вызовы split_ddl и apply_task_sql_to_objects в cli.py перехватом OverloadedFunctionError (а также добавьте проверку прямо в task_apply, чтобы отсекать такие функции ещё на этапе наката на DEV):
+	python
+	from parser import (
+	    split_ddl,
+	    assemble_object,
+	    apply_task_sql_to_objects,
+	    split_task_sections,
+	    analyze_sql_composition,
+	    OverloadedFunctionError,
+	)
+	В init_from_dump, task_apply, task_register и task_revert добавьте перехват исключения:
+	python
+	try:
+	    # вызов split_ddl(...) или apply_task_sql_to_objects(...)
+	except OverloadedFunctionError as e:
+	    conn.rollback()
+	    console.print(f"[bold yellow]ПРЕДУПРЕЖДЕНИЕ:[/bold yellow] [red]{e}[/red]")
+	    raise typer.Exit(1)
+
+Что ещё стоит учесть для перегрузок на уровне БД
+!!!Если кто-то создаст перегруженную функцию в обход релизного менеджера, то будет неприятность. Это - ограничение!!!
+=====================================================================================================================================================

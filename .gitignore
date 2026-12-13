@@ -1,0 +1,20 @@
+# Database credentials and local configs
+dbr.ini
+*.env
+.env*
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Temporary test outputs
+/tmp/
+release_*.sql
+full_schema.sql
+initial_dump.sql

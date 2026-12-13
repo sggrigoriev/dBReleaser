@@ -1,0 +1,181 @@
+
+Руководство пользователя DBR
+
+
+1. Назначение и архитектура
+
+DBR — это инструмент (CLI-утилита + веб-портал на FastAPI) для управления изменениями схемы и данных PostgreSQL с привязкой к задачам (Jira) и контролируемым жизненным циклом релизов.
+Ключевые возможности:
+• Атомарное хранение DDL (objects/): первичный дамп распиливается на отдельные файлы объектов. Циклические ссылки (внешние ключи, триггеры, индексы) выносятся в отдельные файлы и подключаются в конце основного объекта через теги -- @dbr-ref:.
+• Разделение наката и отката (-- @dbr-up / -- @dbr-down): в релиз попадает только секция наката (DDL + DML). Эталонные файлы в objects/ обновляются автоматически через AST-парсер (pglast), при этом манипуляции с данными (INSERT/UPDATE/DELETE) в эталонный DDL не попадают.
+• Граф зависимостей: система автоматически отслеживает связи между объектами (USES_TABLE, CALLS_FUNC, TRIGGER_FUNC, CHECK_FUNC) и умеет собирать полную схему БД в строгом топологическом порядке.
+• Защита от перегрузок: утилита блокирует работу с одноимёнными функциями PostgreSQL с разными наборами параметров, чтобы избежать неоднозначности при обновлении файлов.
+• Машина состояний релизов: триггеры PostgreSQL в схеме dbr_meta запрещают изменять состав релиза после перевода в статус FROZEN или DEPLOYED.
+
+2. Настройка окружения (dbr.ini)
+
+Утилита поддерживает работу с несколькими базами данных (профилями) через файл конфигурации dbr.ini. Поиск файла выполняется в следующем порядке:
+1. Путь, переданный через глобальный флаг -c / --config
+2. Переменная окружения DBR_CONFIG
+3. Файл ./dbr.ini в текущей рабочей директории
+4. Файл ~/.config/dbr/dbr.ini
+Пример dbr.ini:
+ini
+[default]
+env = dev
+
+[dev]
+host = 10.10.10.5
+port = 5432
+dbname = dev_db
+user = pacuserdb
+password = secret_password
+repo_dir = /path/to/your/sqls
+
+[staging]
+host = 10.10.10.6
+port = 5432
+dbname = staging_db
+user = pacuserdb
+password = staging_password
+repo_dir = /path/to/your/sqls
+Use code with caution.
+(Рекомендуется добавить dbr.ini в .gitignore, чтобы пароли не попадали в систему контроля версий).
+Переключение профилей при запуске любой команды:
+bash
+dbr status                  # использует профиль по умолчанию ([default] -> dev)
+dbr --env staging status    # переключается на профиль [staging]
+dbr -c /etc/dbr.ini status  # использует указанный файл конфигурации
+Use code with caution.
+
+3. Первичная инициализация новой БД
+
+
+Шаг 1. Развёртывание системной схемы dbr_meta
+
+Выполните один раз на целевой базе данных (создаст таблицы реестра, представления и триггеры защиты):
+bash
+psql "postgresql://user:pass@host:5432/dbname" -f /path/to/dbr-tool/schema.sql
+Use code with caution.
+
+Шаг 2. Импорт существующей схемы БД в репозиторий
+
+Снимите чистый DDL-дамп нужных схем (без данных) и передайте его в DBR:
+bash
+pg_dump -s -n public "postgresql://user:pass@host:5432/dbname" > initial_dump.sql
+dbr object init-from-dump initial_dump.sql
+Use code with caution.
+Утилита создаст структуру папок (tables/, views/, functions/, constraints/, triggers/, indexes/), расставит ссылки -- @dbr-ref: и построит граф зависимостей.
+
+4. Ежедневный цикл работы с задачами
+
+
+4.1. Создание задачи
+
+bash
+dbr task new PROJ-101 -u "https://company.ru" -d "Добавление статуса заказа"
+Use code with caution.
+В директории repo_dir/tasks/ будет создан шаблон PROJ-101.sql:
+sql
+-- Jira: https://company.ru
+-- Task: PROJ-101
+-- Description: Добавление статуса заказа
+
+-- @dbr-up
+ALTER TABLE public.orders ADD COLUMN priority int DEFAULT 1;
+INSERT INTO public.order_statuses (code, title) VALUES ('URGENT', 'Срочный');
+
+-- @dbr-down
+DELETE FROM public.order_statuses WHERE code = 'URGENT';
+ALTER TABLE public.orders DROP COLUMN priority;
+Use code with caution.
+Примечание: если в блоке -- @dbr-up присутствуют изменения данных (DML), блок -- @dbr-down с явным откатом данных обязателен.
+
+4.2. Накатка и отладка на DEV
+
+bash
+dbr task apply PROJ-101
+Use code with caution.
+• Проверяет скрипт на отсутствие перегруженных функций.
+• Выполняет на DEV-базе только блок -- @dbr-up.
+• Сохраняет блоки UP и DOWN в базу метаданных и переводит задачу в статус TESTING.
+
+4.3. Регистрация задачи
+
+После успешной проверки на DEV зафиксируйте задачу:
+bash
+dbr task register PROJ-101
+Use code with caution.
+• Проверяет наличие -- @dbr-down (если были изменения данных).
+• Обновляет эталонные DDL-файлы в repo_dir/objects/ (отфильтровывая DML).
+• Пересчитывает граф зависимостей объектов.
+• Переводит задачу в статус REGISTERED (готова к включению в релиз).
+
+4.4. Внесение исправлений в задачу
+
+Предусмотрено два сценария:
+• Вариант А: Доработка поверх (Patch / Amend) — если задача ещё не в FROZEN/DEPLOYED релизе:
+	1. Создайте файл repo_dir/tasks/PROJ-101_fix1.sql с блоками -- @dbr-up и -- @dbr-down.
+	2. Накатите патч и перерегистрируйте задачу:bash
+dbr task apply PROJ-101 --patch
+dbr task register PROJ-101
+Use code with caution.
+• Вариант Б: Полная отмена задачи (Revert) — откат изменений на DEV и исключение из релизов:bash
+dbr task revert PROJ-101
+Use code with caution.
+Утилита автоматически выполнит все блоки -- @dbr-down в обратном порядке (от последнего патча к основному скрипту), восстановит файлы в objects/, пересчитает зависимости и пометит задачу как REVERTED. После этого при необходимости можно заново создать dbr task new PROJ-101 ....
+
+5. Работа с релизами и статусами
+
+
+5.1. Сводка по текущему состоянию
+
+bash
+dbr status
+Use code with caution.
+Выводит две таблицы: все активные задачи (с указанием привязки к релизу) и список всех релизов.
+
+5.2. Формирование и управление релизом
+
+1. Создать релиз (по умолчанию включает все свободные задачи в статусе REGISTERED):bash
+dbr release create v1.2.0
+# Или с исключением конкретных задач:
+dbr release create v1.2.0 -e PROJ-105 -e PROJ-108
+Use code with caution.
+2. Точечно изменить состав (доступно только пока релиз в статусе DRAFT):bash
+dbr release add-task v1.2.0 PROJ-105
+dbr release remove-task v1.2.0 PROJ-101
+Use code with caution.
+3. Собрать итоговый SQL-скрипт для установки на PROD/Staging:bash
+dbr release build v1.2.0 -o release_v1.2.0.sql
+Use code with caution.
+(В итоговый файл попадают только секции -- @dbr-up всех задач и патчей релиза с контрольными суммами SHA-256).
+4. Управление статусами релиза:bash
+dbr release set-status v1.2.0 FROZEN     # Передан в QA/Staging: изменение состава заблокировано
+dbr release set-status v1.2.0 DEPLOYED   # Установлен на PROD: релиз закрыт навсегда (Read-Only)
+dbr release set-status v1.2.0 CANCELLED  # Отмена релиза (задачи возвращаются в пул свободных)
+Use code with caution.
+
+6. Работа с объектами и графом зависимостей
+
+• Получить полный DDL объекта (основное тело + все вынесенные ограничения, индексы и триггеры по ссылкам -- @dbr-ref:):bash
+dbr object get public.orders
+Use code with caution.
+• Просмотреть граф зависимостей объекта (от чего зависит он и какие функции/таблицы/триггеры зависят от него):bash
+dbr object deps public.orders
+Use code with caution.
+• Собрать полный DDL-скрипт всей БД с нуля (в строгом топологическом порядке зависимостей):bash
+dbr object build-all -o full_schema.sql
+Use code with caution.
+
+7. Веб-портал и REST API
+
+Для визуального просмотра задач, релизов, графа зависимостей и выгрузки готовых SQL-скриптов запустите встроенный веб-сервер:
+bash
+dbr web
+# Или для конкретного профиля из dbr.ini и внешнего порта:
+dbr --env staging web --host 0.0.0.0 --port 8080
+Use code with caution.
+После запуска в браузере доступны:
+• http://127.0.0 — веб-интерфейс (вкладки «Задачи», «Релизы», «Объекты и Зависимости», кнопка скачивания полной топологической схемы).
+• http://127.0.0 — интерактивная документация REST API (Swagger UI).

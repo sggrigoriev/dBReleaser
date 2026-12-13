@@ -1,0 +1,775 @@
+Let's build both features cleanly in structured, short-line Python modules so nothing gets mangled on copy-paste:
+1. Feature 1: Topological Full-Schema Builder (dbr object build-all)
+    • Uses Kahn's algorithm on dbr_meta.object_dependencies + dbr_meta.object_chunks.
+    • Separates PRIMARY object bodies (created first in topological dependency order: e.g., CHECK helper functions before tables that call them, tables before views/functions that query them) from DEPENDENCY chunks (FOREIGN KEY constraints, TRIGGERs, INDEXes applied at the end so circular foreign keys and trigger loops never fail).
+2. Feature 2: FastAPI Web Portal (dbr web)
+    • Lightweight REST API + built-in HTML/CSS dashboard served directly via dbr web (using FastAPI + Uvicorn) to view active tasks, release contents, and object dependency graphs in the browser.
+To keep every code block strictly formatted and easy to verify, we'll start with Feature 1 (Topological Full-Schema Builder) first.
+
+
+Feature 1: Topological Full-Schema Builder
+
+
+Append this function to the bottom of dbr_tool/deps.py (strict 4-space indentation, short lines):
+python
+from collections import defaultdict, deque
+from pathlib import Path
+
+def build_full_schema_sql(cur, objects_dir: Path) -> str:
+    """
+    Assembles a complete, dependency-ordered DDL script for a fresh database:
+      1. Creates schemas.
+      2. Creates PRIMARY object bodies in topological dependency order
+         (so CHECK functions exist before tables, tables exist before views/procs).
+      3. Applies DEPENDENCY chunks (FK constraints, triggers, indexes) last
+         to safely resolve circular references.
+    """
+    cur.execute(
+        """
+        SELECT object_id, schema_name, object_name, object_type, main_file
+        FROM dbr_meta.objects
+        ORDER BY object_id
+        """
+    )
+    objects = {row["object_id"]: row for row in cur.fetchall()}
+
+    cur.execute(
+        """
+        SELECT object_id, chunk_type, file_path, load_order
+        FROM dbr_meta.object_chunks
+        ORDER BY object_id, load_order
+        """
+    )
+    chunks_by_obj = defaultdict(list)
+    for ch in cur.fetchall():
+        chunks_by_obj[ch["object_id"]].append(ch)
+
+    cur.execute(
+        """
+        SELECT object_id, depends_on_id, dependency_type
+        FROM dbr_meta.object_dependencies
+        """
+    )
+    raw_deps = cur.fetchall()
+
+    # Build directed graph: prereq_id -> set of dependent_ids
+    # Note: TRIGGER_FUNC is deferred to step 3 (triggers are DEPENDENCY chunks),
+    # so we exclude TRIGGER_FUNC from primary body ordering to avoid table<->func cycles.
+    adj: dict[int, set[int]] = defaultdict(set)
+    in_degree: dict[int, int] = {oid: 0 for oid in objects}
+
+    for dep in raw_deps:
+        src = dep["object_id"]
+        dst = dep["depends_on_id"]
+        if dep["dependency_type"] == "TRIGGER_FUNC":
+            continue
+        if src in objects and dst in objects and src != dst:
+            if src not in adj[dst]:
+                adj[dst].add(src)
+                in_degree[src] += 1
+
+    # Kahn's topological sort
+    queue = deque(sorted(oid for oid, deg in in_degree.items() if deg == 0))
+    ordered_ids: list[int] = []
+
+    while queue:
+        curr = queue.popleft()
+        ordered_ids.append(curr)
+        for nxt in sorted(adj[curr]):
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    # Append any remaining cyclic nodes deterministically
+    if len(ordered_ids) < len(objects):
+        seen = set(ordered_ids)
+        for oid in sorted(objects):
+            if oid not in seen:
+                ordered_ids.append(oid)
+
+    schemas = sorted({o["schema_name"] for o in objects.values() if o["schema_name"] != "public"})
+    lines = [
+        "-- ============================================================================",
+        "-- FULL SCHEMA DEPLOYMENT SCRIPT (Topologically Ordered by DBR)",
+        "-- ============================================================================\n",
+        "BEGIN;\n",
+    ]
+
+    for sch in schemas:
+        lines.append(f"CREATE SCHEMA IF NOT EXISTS {sch};")
+    if schemas:
+        lines.append("")
+
+    # Phase 1: PRIMARY object definitions in topological order
+    lines.append("-- ----------------------------------------------------------------------------")
+    lines.append("-- PHASE 1: Primary Objects (Functions, Tables, Views)")
+    lines.append("-- ----------------------------------------------------------------------------\n")
+
+    deferred_chunks: list[tuple[dict, dict]] = []
+
+    for oid in ordered_ids:
+        obj = objects[oid]
+        for ch in chunks_by_obj[oid]:
+            if ch["chunk_type"] == "PRIMARY":
+                fpath = objects_dir / ch["file_path"]
+                if fpath.exists():
+                    raw_sql = fpath.read_text(encoding="utf-8")
+                    # Strip @dbr-ref footer comments from clean output
+                    clean_lines = [
+                        ln for ln in raw_sql.splitlines()
+                        if not ln.strip().startswith("-- @dbr-ref:")
+                        and ln.strip() != "-- Вынесенные зависимости объекта:"
+                    ]
+                    lines.append(
+                        f"-- Object: {obj['schema_name']}.{obj['object_name']} ({obj['object_type']})"
+                    )
+                    lines.append("\n".join(clean_lines).strip() + "\n")
+            else:
+                deferred_chunks.append((obj, ch))
+
+    # Phase 2: DEPENDENCY chunks (FKs, Indexes, Triggers)
+    lines.append("-- ----------------------------------------------------------------------------")
+    lines.append("-- PHASE 2: Constraints, Indexes, and Triggers")
+    lines.append("-- ----------------------------------------------------------------------------\n")
+
+    for obj, ch in deferred_chunks:
+        fpath = objects_dir / ch["file_path"]
+        if fpath.exists():
+            lines.append(f"-- Dependency for {obj['schema_name']}.{obj['object_name']}: {ch['file_path']}")
+            lines.append(fpath.read_text(encoding="utf-8").strip() + "\n")
+
+    lines.append("COMMIT;\n")
+    return "\n".join(lines)
+Use code with caution.
+
+Step 2: Add the dbr object build-all Command to dbr_tool/cli.py
+
+1. Update the import from .deps at the top of dbr_tool/cli.py:python
+from .deps import (
+    build_full_schema_sql,
+    extract_plpgsql_body_deps,
+    fetch_pg_catalog_deps,
+)
+Use code with caution.
+2. Add this command right after get_object_deps in dbr_tool/cli.py:python
+@obj_app.command("build-all")
+def build_all_objects(
+    out_file: Path = typer.Option(
+        Path("full_schema.sql"), "--out", "-o", help="Итоговый SQL-файл полной схемы"
+    ),
+):
+    """Собирает единый DDL-скрипт всей БД в топологическом порядке зависимостей."""
+    objects_dir = REPO_DIR / "objects"
+    with get_conn() as conn, conn.cursor() as cur:
+        full_sql = build_full_schema_sql(cur, objects_dir)
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_text(full_sql, encoding="utf-8")
+    console.print(
+        f"[bold green]Полная схема БД собрана в файл: {out_file}[/bold green]"
+    )
+Use code with caution.
+3. Verify syntax:bash
+python3 -m py_compile dbr_tool/deps.py dbr_tool/cli.py
+
+============================================================================================================
+Here is Feature 2: the FastAPI Web Portal (dbr_tool/web.py + dbr web CLI command), structured in short lines and strict 4-space indentation.
+It provides:
+1. REST API endpoints (/api/tasks, /api/releases, /api/objects, /api/objects/{object_id}/deps, /api/releases/{version}/build) backed by the exact same dbr_meta database schema.
+2. Built-in Web Dashboard (/): A clean single-page UI (zero external frontend build steps required) to browse active tasks, inspect release contents, download assembled release SQL, and click any database object to inspect its incoming/outgoing dependencies and full DDL.
+
+Step 1: Add FastAPI & Uvicorn to pyproject.toml
+
+Update the dependencies list in pyproject.toml and re-run pipx install -e . --force so fastapi and uvicorn are installed into the dbr-tool environment:
+toml
+dependencies = [
+    "pglast>=6.0",
+    "typer>=0.12.0",
+    "psycopg[binary]>=3.1.18",
+    "rich>=13.7.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+]
+Use code with caution.
+Then run in /home/gsg/Activities/Maximatelecom/Development/dBReleaser/dbr-tool:
+bash
+pipx install -e . --force
+Use code with caution.
+
+Step 2: Create dbr_tool/web.py
+
+Create a new file dbr_tool/web.py with the REST API and embedded dashboard:
+python
+import os
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, PlainTextResponse
+import psycopg
+from psycopg.rows import dict_row
+
+from .deps import build_full_schema_sql
+from .parser import assemble_object
+
+app = FastAPI(title="DBR Portal — Database Release & Registry")
+
+DB_DSN = os.getenv(
+    "DBR_DSN", "postgresql://postgres:postgres@localhost:5432/dev_db"
+)
+REPO_DIR = Path(os.getenv("DBR_REPO_DIR", "./db_repo"))
+
+
+def _get_conn():
+    dsn = os.getenv("DBR_DSN", DB_DSN)
+    return psycopg.connect(dsn, row_factory=dict_row)
+
+
+def _get_repo_dir() -> Path:
+    return Path(os.getenv("DBR_REPO_DIR", str(REPO_DIR)))
+
+
+@app.get("/api/tasks")
+def api_list_tasks():
+    with _get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT t.task_id, t.jira_key, t.jira_url, t.description,
+                   t.author, t.status, t.created_at, t.registered_at,
+                   COALESCE(r.version_tag, '') AS release_tag
+            FROM dbr_meta.tasks t
+            LEFT JOIN dbr_meta.release_tasks rt ON rt.task_id = t.task_id
+            LEFT JOIN dbr_meta.releases r
+              ON r.release_id = rt.release_id AND r.status <> 'CANCELLED'
+            ORDER BY t.task_id DESC
+            """
+        )
+        return cur.fetchall()
+
+
+@app.get("/api/releases")
+def api_list_releases():
+    with _get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT r.release_id, r.version_tag, r.status, r.created_by,
+                   r.created_at, r.frozen_at, r.deployed_at,
+                   count(rt.task_id) AS tasks_count
+            FROM dbr_meta.releases r
+            LEFT JOIN dbr_meta.release_tasks rt ON rt.release_id = r.release_id
+            GROUP BY r.release_id
+            ORDER BY r.release_id DESC
+            """
+        )
+        return cur.fetchall()
+
+
+@app.get("/api/releases/{version}/sql", response_class=PlainTextResponse)
+def api_release_sql(version: str):
+    with _get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT * FROM dbr_meta.v_release_build_plan
+            WHERE version_tag = %s
+            """,
+            (version,),
+        )
+        rows = cur.fetchall()
+
+    if not rows:
+        raise HTTPException(status_code=404, detail="Release not found or empty")
+
+    chunks = [f"-- RELEASE: {version}\n"]
+    for r in rows:
+        chunks.append(
+            f"-- Task: {r['jira_key']} | {r['file_name']} (patch #{r['patch_seq']})\n"
+            f"{r['sql_content']}\n"
+        )
+    return "\n".join(chunks)
+
+
+@app.get("/api/objects")
+def api_list_objects():
+    with _get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT object_id, schema_name, object_name, object_type,
+                   main_file, updated_at
+            FROM dbr_meta.objects
+            ORDER BY schema_name, object_type, object_name
+            """
+        )
+        return cur.fetchall()
+
+
+@app.get("/api/objects/{object_id}")
+def api_object_details(object_id: int):
+    repo_dir = _get_repo_dir()
+    with _get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT * FROM dbr_meta.objects WHERE object_id = %s",
+            (object_id,),
+        )
+        obj = cur.fetchone()
+        if not obj:
+            raise HTTPException(status_code=404, detail="Object not found")
+
+        cur.execute(
+            """
+            SELECT d.dependency_type, o.object_id, o.object_type,
+                   o.schema_name || '.' || o.object_name AS full_name
+            FROM dbr_meta.object_dependencies d
+            JOIN dbr_meta.objects o ON o.object_id = d.depends_on_id
+            WHERE d.object_id = %s
+            ORDER BY d.dependency_type, full_name
+            """,
+            (object_id,),
+        )
+        outgoing = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT d.dependency_type, o.object_id, o.object_type,
+                   o.schema_name || '.' || o.object_name AS full_name
+            FROM dbr_meta.object_dependencies d
+            JOIN dbr_meta.objects o ON o.object_id = d.object_id
+            WHERE d.depends_on_id = %s
+            ORDER BY d.dependency_type, full_name
+            """,
+            (object_id,),
+        )
+        incoming = cur.fetchall()
+
+    main_path = repo_dir / "objects" / obj["main_file"]
+    full_ddl = (
+        assemble_object(main_path, repo_dir / "objects")
+        if main_path.exists()
+        else "-- DDL file not found on disk"
+    )
+
+    return {
+        "object": obj,
+        "outgoing_deps": outgoing,
+        "incoming_deps": incoming,
+        "full_ddl": full_ddl,
+    }
+
+
+@app.get("/api/full-schema.sql", response_class=PlainTextResponse)
+def api_full_schema():
+    repo_dir = _get_repo_dir()
+    with _get_conn() as conn, conn.cursor() as cur:
+        return build_full_schema_sql(cur, repo_dir / "objects")
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>DBR Portal</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #1f2937; }
+  header { background: #1e293b; color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+  header h1 { margin: 0; font-size: 18px; }
+  .btn { background: #2563eb; color: #fff; border: none; padding: 7px 14px; border-radius: 5px; cursor: pointer; text-decoration: none; font-size: 13px; }
+  .tabs { display: flex; gap: 8px; padding: 16px 24px 0; border-bottom: 1px solid #cbd5e1; background: #fff; }
+  .tab { padding: 10px 16px; cursor: pointer; border-bottom: 2px solid transparent; font-weight: 500; }
+  .tab.active { border-bottom-color: #2563eb; color: #2563eb; }
+  .container { padding: 20px 24px; max-width: 1200px; margin: 0 auto; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 6px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid #e2e8f0; font-size: 14px; }
+  th { background: #f8fafc; font-weight: 600; color: #475569; }
+  .badge { padding: 2px 8px; border-radius: 12px; font-size: 12px; font-weight: 600; background: #e2e8f0; }
+  .badge.REGISTERED, .badge.DEPLOYED { background: #dcfce7; color: #166534; }
+  .badge.TESTING, .badge.FROZEN { background: #fef9c3; color: #854d0e; }
+  .badge.REVERTED, .badge.CANCELLED { background: #fee2e2; color: #991b1b; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 6px; overflow-x: auto; font-size: 13px; }
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>DBR — Database Release &amp; Registry</h1>
+  <a class="btn" href="/api/full-schema.sql" target="_blank">Скачать Full Schema DDL</a>
+</header>
+<div class="tabs">
+  <div class="tab active" onclick="switchTab('tasks', this)">Задачи</div>
+  <div class="tab" onclick="switchTab('releases', this)">Релизы</div>
+  <div class="tab" onclick="switchTab('objects', this)">Объекты и Зависимости</div>
+</div>
+<div class="container">
+  <div id="panel-tasks" class="panel active">
+    <table><thead><tr><th>Jira</th><th>Статус</th><th>Релиз</th><th>Автор</th><th>Описание</th></tr></thead>
+    <tbody id="tbl-tasks"></tbody></table>
+  </div>
+  <div id="panel-releases" class="panel">
+    <table><thead><tr><th>Версия</th><th>Статус</th><th>Задач</th><th>Создал</th><th>Действия</th></tr></thead>
+    <tbody id="tbl-releases"></tbody></table>
+  </div>
+  <div id="panel-objects" class="panel">
+    <div class="split">
+      <div>
+        <table><thead><tr><th>Схема.Имя</th><th>Тип</th><th></th></tr></thead>
+        <tbody id="tbl-objects"></tbody></table>
+      </div>
+      <div id="obj-detail" style="background:#fff;padding:16px;border-radius:6px;box-shadow:0 1px 3px rgba(0,0,0,0.08);">
+        <em>Выберите объект слева для просмотра зависимостей и полного DDL</em>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+function switchTab(name, el) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  el.classList.add('active');
+  document.getElementById('panel-' + name).classList.add('active');
+}
+async function loadAll() {
+  const tasks = await (await fetch('/api/tasks')).json();
+  document.getElementById('tbl-tasks').innerHTML = tasks.map(t => `
+    <tr>
+      <td><a href="${t.jira_url}" target="_blank">${t.jira_key}</a></td>
+      <td><span class="badge ${t.status}">${t.status}</span></td>
+      <td>${t.release_tag || '—'}</td>
+      <td>${t.author}</td>
+      <td>${t.description || ''}</td>
+    </tr>`).join('');
+
+  const rels = await (await fetch('/api/releases')).json();
+  document.getElementById('tbl-releases').innerHTML = rels.map(r => `
+    <tr>
+      <td><strong>${r.version_tag}</strong></td>
+      <td><span class="badge ${r.status}">${r.status}</span></td>
+      <td>${r.tasks_count}</td>
+      <td>${r.created_by}</td>
+      <td><a class="btn" href="/api/releases/${r.version_tag}/sql" target="_blank">SQL релиза</a></td>
+    </tr>`).join('');
+
+  const objs = await (await fetch('/api/objects')).json();
+  document.getElementById('tbl-objects').innerHTML = objs.map(o => `
+    <tr>
+      <td>${o.schema_name}.${o.object_name}</td>
+      <td>${o.object_type}</td>
+      <td><button class="btn" onclick="inspectObj(${o.object_id})">Открыть</button></td>
+    </tr>`).join('');
+}
+async function inspectObj(id) {
+  const d = await (await fetch('/api/objects/' + id)).json();
+  const outList = d.outgoing_deps.map(x => `<li><b>${x.dependency_type}</b> &rarr; ${x.full_name} (${x.object_type})</li>`).join('') || '<li>Нет</li>';
+Use code with caution.
+const inList = d.incoming_deps.map(x => <li><b>${x.dependency_type}</b> &larr; ${x.full_name} (${x.object_type})</li>).join('') || 'Нет';
+document.getElementById('obj-detail').innerHTML = `
+${d.object.schema_name}.${d.object.object_name} (${d.object.object_type})
+Зависит от:
+${outList}
+От него зависят:
+${inList}
+Полный DDL (со ссылками @dbr-ref):
+${d.full_ddl.replace(/</g, '<')}`;
+}
+loadAll();
+
+
+
+"""
+@app.get("/", response_class=HTMLResponse)
+def dashboard():
+return DASHBOARD_HTML
+
+---
+
+### Step 3: Add `dbr web` Command to `dbr_tool/cli.py`
+
+Add this command to **`dbr_tool/cli.py`** right above `if __name__ == "__main__":`:
+
+```python
+@app.command("web")
+def run_web_portal(
+    host: str = typer.Option("127.0.0.1", "--host", "-h", help="Хост сервера"),
+    port: int = typer.Option(8000, "--port", "-p", help="Порт сервера"),
+) -> None:
+    """Запускает веб-портал DBR (FastAPI + Uvicorn)."""
+    import uvicorn
+
+    console.print(
+        f"[bold green]Запуск веб-портала DBR на http://{host}:{port}[/bold green]"
+    )
+    uvicorn.run("dbr_tool.web:app", host=host, port=port, reload=False)
+
+Step 4: Verify & Launch
+
+1. Check syntax across all modules:bash
+python3 -m py_compile dbr_tool/parser.py dbr_tool/deps.py dbr_tool/web.py dbr_tool/cli.py
+Use code with caution.
+2. Launch the web portal (make sure DBR_DSN and DBR_REPO_DIR are exported in your shell):bash
+dbr web
+Use code with caution.
+Open http://127.0.0.1:8000 in your browser (or http://127.0.0 for interactive Swagger API documentation).
+
+=====================================================================================================
+The FastAPI portal is up and running cleanly. Now we can move to the final step: Automatic Git integration.
+
+What the Git Integration Will Do
+
+When enabled (controlled via an environment variable like DBR_GIT_AUTO=1 or automatically whenever DBR_REPO_DIR is inside a Git repository), dbr will automatically stage and commit changes with structured messages at key lifecycle checkpoints:
+1. dbr object init-from-dump: Commits baseline reference DDLs (chore(dbr): initialize baseline objects from dump).
+2. dbr task register <JIRA-KEY>: Stages objects/ and tasks/<JIRA-KEY>*.sql and commits (feat(dbr): register task <JIRA-KEY> (<description>)).
+3. dbr task revert <JIRA-KEY>: Stages updated objects/ and reverted task files (revert(dbr): revert task <JIRA-KEY>).
+4. dbr release build <VERSION> & dbr release set-status <VERSION> DEPLOYED: Commits the built release SQL and creates an annotated Git tag db-<VERSION> when marked DEPLOYED.
+To keep all Python code strictly formatted with 4-space indentation and short lines, we will deliver this in two small parts:
+• Part 1: Create dbr_tool/git_sync.py (isolated Git helper using standard subprocess, zero extra dependencies).
+• Part 2: Hook git_commit_repo(...) and git_tag_release(...) into dbr_tool/cli.py.
+
+Part 1: Create dbr_tool/git_sync.py
+
+Create dbr_tool/git_sync.py with the following code:
+python
+import os
+from pathlib import Path
+import subprocess
+
+
+def _run_git(repo_dir: Path, args: list[str]) -> tuple[bool, str]:
+    """Runs a git command inside repo_dir and returns (success, output)."""
+    try:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        out = (res.stdout or res.stderr).strip()
+        return res.returncode == 0, out
+    except FileNotFoundError:
+        return False, "git binary not found"
+
+
+def is_git_enabled(repo_dir: Path) -> bool:
+    """Checks if auto-commit is allowed and repo_dir is inside a Git worktree."""
+    flag = os.getenv("DBR_GIT_AUTO", "1").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return False
+    if not repo_dir.exists():
+        return False
+    ok, out = _run_git(repo_dir, ["rev-parse", "--is-inside-work-tree"])
+    return ok and out == "true"
+
+
+def git_commit_repo(
+    repo_dir: Path,
+    message: str,
+    paths: list[str] | None = None,
+) -> tuple[bool, str]:
+    """
+    Stages specified relative paths (or all changes in repo_dir)
+    and creates a Git commit if there are staged changes.
+    """
+    if not is_git_enabled(repo_dir):
+        return False, "Git auto-commit skipped (not a git repo or disabled)"
+
+    target_paths = paths if paths else ["."]
+    ok, out = _run_git(repo_dir, ["add", "--", *target_paths])
+    if not ok:
+        return False, f"git add failed: {out}"
+
+    # Check if anything is actually staged
+    has_diff_ok, _ = _run_git(repo_dir, ["diff", "--cached", "--quiet"])
+    if has_diff_ok:
+        return True, "No file changes to commit"
+
+    ok, out = _run_git(repo_dir, ["commit", "-m", message])
+    if not ok:
+        return False, f"git commit failed: {out}"
+
+    return True, out
+
+
+def git_tag_release(
+    repo_dir: Path, version_tag: str, message: str
+) -> tuple[bool, str]:
+    """Creates or updates an annotated Git tag for a deployed release."""
+    if not is_git_enabled(repo_dir):
+        return False, "Git tagging skipped"
+
+    tag_name = f"db-{version_tag}"
+    ok, out = _run_git(
+        repo_dir, ["tag", "-a", tag_name, "-f", "-m", message]
+    )
+    if not ok:
+        return False, f"git tag failed: {out}"
+
+    return True, f"Created Git tag {tag_name}"
+Use code with caution.
+Verify syntax right after creating the file:
+bash
+python3 -m py_compile dbr_tool/git_sync.py
+Use code with caution.
+Once dbr_tool/git_sync.py compiles cleanly, let me know and I will provide Part 2 (the exact lines to hook git_commit_repo and git_tag_release into dbr_tool/cli.py).
+
+================================================================================================================
+
+Could I have the dB parameters (host, port dbname, user & password) as parameters in some part of my scripts (or ini file) to be able start this for different dBs?
+
+Yes — the cleanest way is a centralized dbr.ini config file with named profiles ([dev], [staging], [prod]) plus a global --env / -e CLI flag.
+With this setup:
+• Both dbr CLI commands and dbr web read the exact same dbr.ini file.
+• You can switch databases anytime using dbr --env staging status or dbr --env dev web without touching environment variables.
+• If DBR_DSN is set in the environment, it still works as an override.
+
+Step 1: Create a Sample dbr.ini Config File
+
+Put dbr.ini in your working directory (or ~/.config/dbr/dbr.ini):
+ini
+[default]
+env = dev
+
+[dev]
+host = remote-dev-host
+port = 5432
+dbname = dev_db
+user = pacuserdb
+password = your_dev_password
+repo_dir = /home/gsg/Activities/Maximatelecom/Development/dBReleaser/sqls
+
+[staging]
+host = remote-staging-host
+port = 5432
+dbname = staging_db
+user = pacuserdb
+password = your_staging_password
+repo_dir = /home/gsg/Activities/Maximatelecom/Development/dBReleaser/sqls
+Use code with caution.
+(Tip: Add dbr.ini to your .gitignore so database passwords are never committed to Git).
+
+Step 2: Create dbr_tool/config.py
+
+Create a dedicated configuration loader dbr_tool/config.py using Python's built-in configparser (zero external dependencies):
+python
+import configparser
+import os
+from pathlib import Path
+from urllib.parse import quote_plus
+
+
+def find_config_file(explicit_path: Path | None = None) -> Path | None:
+    """Finds dbr.ini in explicit path, DBR_CONFIG env, cwd, or ~/.config/dbr/."""
+    candidates: list[Path] = []
+    if explicit_path:
+        candidates.append(explicit_path)
+    if os.getenv("DBR_CONFIG"):
+        candidates.append(Path(os.environ["DBR_CONFIG"]))
+
+    candidates.extend([
+        Path.cwd() / "dbr.ini",
+        Path.home() / ".config" / "dbr" / "dbr.ini",
+    ])
+
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def load_profile(
+    env_name: str | None = None,
+    config_path: Path | None = None,
+) -> tuple[str, Path]:
+    """
+    Resolves (dsn, repo_dir) from dbr.ini for the chosen environment profile,
+    falling back to DBR_DSN / DBR_REPO_DIR environment variables.
+    """
+    cfg_file = find_config_file(config_path)
+    target_env = env_name or os.getenv("DBR_ENV")
+
+    if cfg_file:
+        parser = configparser.ConfigParser()
+        parser.read(cfg_file, encoding="utf-8")
+
+        if not target_env:
+            target_env = parser.get("default", "env", fallback="dev")
+
+        if parser.has_section(target_env):
+            sec = parser[target_env]
+            if sec.get("dsn"):
+                dsn = sec["dsn"]
+            else:
+                host = sec.get("host", "localhost")
+                port = sec.get("port", "5432")
+                dbname = sec.get("dbname", "dev_db")
+                user = quote_plus(sec.get("user", "postgres"))
+                password = quote_plus(sec.get("password", ""))
+                dsn = f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
+
+            repo_str = sec.get(
+                "repo_dir", os.getenv("DBR_REPO_DIR", "./db_repo")
+            )
+            return dsn, Path(repo_str).expanduser()
+
+        if env_name:
+            raise ValueError(
+                f"Профиль [{env_name}] не найден в файле {cfg_file}"
+            )
+
+    dsn = os.getenv(
+        "DBR_DSN", "postgresql://postgres:postgres@localhost:5432/dev_db"
+    )
+    repo_dir = Path(os.getenv("DBR_REPO_DIR", "./db_repo")).expanduser()
+    return dsn, repo_dir
+Use code with caution.
+
+Step 3: Wire config.py into dbr_tool/cli.py and dbr_tool/web.py
+
+
+1. Update dbr_tool/cli.py
+
+Replace the static DB_DSN / REPO_DIR lines and add a @app.callback() so --env (-e) and --config (-c) work globally across every subcommand (dbr --env staging task apply ... or dbr --env staging web):
+python
+# Add to imports at the top of dbr_tool/cli.py:
+from .config import load_profile
+
+# Replace static DB_DSN / REPO_DIR and add global callback:
+DB_DSN = os.getenv(
+    "DBR_DSN", "postgresql://postgres:postgres@localhost:5432/dev_db"
+)
+REPO_DIR = Path(os.getenv("DBR_REPO_DIR", "./db_repo"))
+
+
+@app.callback()
+def main_callback(
+    env: str = typer.Option(
+        None, "--env", "-e", help="Имя профиля БД из dbr.ini (dev, staging...)"
+    ),
+    config: Path = typer.Option(
+        None, "--config", "-c", help="Путь к файлу конфигурации dbr.ini"
+    ),
+) -> None:
+    """Загружает параметры подключения к выбранной БД из dbr.ini."""
+    global DB_DSN, REPO_DIR
+    try:
+        DB_DSN, REPO_DIR = load_profile(env_name=env, config_path=config)
+        # Export to os.environ so 'dbr web' (uvicorn) inherits the active profile
+        os.environ["DBR_DSN"] = DB_DSN
+        os.environ["DBR_REPO_DIR"] = str(REPO_DIR)
+    except ValueError as err:
+        console.print(f"[bold red]Ошибка конфигурации:[/bold red] {err}")
+        raise typer.Exit(1)
+Use code with caution.
+(Note: Because dbr web sets os.environ["DBR_DSN"] and os.environ["DBR_REPO_DIR"] inside main_callback, your existing dbr_tool/web.py will automatically pick up whichever --env profile you passed to dbr --env staging web—no changes needed in web.py!)
+
+Usage Examples
+
+bash
+# Uses [default] -> env = dev from ./dbr.ini
+dbr status
+
+# Switches to [staging] profile in ./dbr.ini
+dbr --env staging status
+
+# Starts the web portal connected to [staging]
+dbr --env staging web
+
+# Uses an explicit config file path
+dbr -c /etc/dbr/dbr.ini -e dev task apply PROJ-101

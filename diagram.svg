@@ -1,0 +1,90 @@
+<svg class="light" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 631.8 226" width="631.8" height="226" id="m607620__root" data-diagram-type="ascii">
+  <style data-mercat-style="universal">.mercat text{font-family:'Google Sans',Roboto,Arial,sans-serif;fill:var(--m-text);dominant-baseline:central}.mercat .m-edge .m-path{fill:none;stroke:var(--m-line);stroke-width:1.5px}.mercat .m-note .m-label{fill:var(--m-note-text)}.mercat .t-label{font-size:13px;font-weight:500}</style>
+  <style data-mercat-style="theme-light">#m607620__root{--m-text:#1f1f1f;--m-line:#545454;--m-note-text:#1f1f1f}</style>
+  <style data-mercat-style="theme-dark">#m607620__root.dark{--m-text:#e3e3e3;--m-line:#bfbfbf;--m-note-text:#e3e3e3}</style>
+  <style data-mercat-style="type">#m607620__root .bus-line{fill:none;stroke:var(--m-line);stroke-width:1.5px;stroke-linecap:round;stroke-linejoin:round}#m607620__root .annotation-text{fill:var(--m-text);font-size:13px;font-weight:500;white-space:pre}</style>
+  <style data-mercat-style="diagram">#m607620__root text{font-family:Google Sans Mono, Roboto Mono, monospace}</style>
+  <g class="mercat mercat-ascii">
+    <g class="m-edge" id="m607620__edge__pt__a1__0" data-role="connector">
+      <line x1="19.25" y1="47" x2="36.25" y2="47" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__pt__a2__0" data-role="connector">
+      <line x1="19.25" y1="69" x2="36.25" y2="69" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__pt__pt__0" data-role="connector">
+      <line x1="53.25" y1="91" x2="70.25" y2="91" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__a3__pt__0" data-role="connector">
+      <line x1="87.25" y1="91" x2="95.75" y2="91" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__a3__a4__0" data-role="connector">
+      <line x1="138.25" y1="91" x2="146.75" y2="91" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__pt__a5__0" data-role="connector">
+      <line x1="53.25" y1="113" x2="70.25" y2="113" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__pt__a7__0" data-role="connector">
+      <line x1="53.25" y1="135" x2="70.25" y2="135" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__pt__a9__0" data-role="connector">
+      <line x1="53.25" y1="157" x2="70.25" y2="157" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__pt__a11__0" data-role="connector">
+      <line x1="19.25" y1="179" x2="36.25" y2="179" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__pt__a13__0" data-role="connector">
+      <line x1="19.25" y1="201" x2="36.25" y2="201" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__pt__pt__1" data-role="connector">
+      <line x1="19.25" y1="47" x2="19.25" y2="201" class="m-path bus-line"/>
+    </g>
+    <g class="m-edge" id="m607620__edge__pt__pt__2" data-role="connector">
+      <line x1="53.25" y1="91" x2="53.25" y2="157" class="m-path bus-line"/>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a0" data-role="annotation">
+      <text x="15" y="25" class="m-label t-label annotation-text" text-anchor="start">dbr_tool/</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a1" data-role="annotation">
+      <text x="49" y="47" class="m-label t-label annotation-text" text-anchor="start">requirements.txt</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a2" data-role="annotation">
+      <text x="49" y="69" class="m-label t-label annotation-text" text-anchor="start">dbr/</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a3" data-role="annotation">
+      <text x="100" y="91" class="m-label t-label annotation-text" text-anchor="start">init</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a4" data-role="annotation">
+      <text x="151" y="91" class="m-label t-label annotation-text" text-anchor="start">.py</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a5" data-role="annotation">
+      <text x="83" y="113" class="m-label t-label annotation-text" text-anchor="start">db.py</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a6" data-role="annotation">
+      <text x="219" y="113" class="m-label t-label annotation-text" text-anchor="start"># Подключение к Postgres</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a7" data-role="annotation">
+      <text x="83" y="135" class="m-label t-label annotation-text" text-anchor="start">parser.py</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a8" data-role="annotation">
+      <text x="219" y="135" class="m-label t-label annotation-text" text-anchor="start"># Парсер DDL (pglast) и распил по файлам с @dbr-ref</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a9" data-role="annotation">
+      <text x="83" y="157" class="m-label t-label annotation-text" text-anchor="start">cli.py</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a10" data-role="annotation">
+      <text x="219" y="157" class="m-label t-label annotation-text" text-anchor="start"># Команды Typer (init, task, release, object)</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a11" data-role="annotation">
+      <text x="49" y="179" class="m-label t-label annotation-text" text-anchor="start">repo/</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a12" data-role="annotation">
+      <text x="219" y="179" class="m-label t-label annotation-text" text-anchor="start"># Папка для хранения распиленных DDL (эталон БД)</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a13" data-role="annotation">
+      <text x="49" y="201" class="m-label t-label annotation-text" text-anchor="start">tasks/</text>
+    </g>
+    <g class="m-node m-note" id="m607620__note__a14" data-role="annotation">
+      <text x="219" y="201" class="m-label t-label annotation-text" text-anchor="start"># Папка для рабочих SQL-файлов разработчиков</text>
+    </g>
+  </g>
+</svg>

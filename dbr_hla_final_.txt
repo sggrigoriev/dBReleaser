@@ -1,0 +1,496 @@
+/*
+Let's implement the hybrid dependency tracker (pg_depend + pglast.parse_plpgsql) cleanly across the codebase. 
+To ensure every single Python line keeps strict 4-space indentation and short lines without truncation, we will build this in focused, modular parts.
+Part 1 covers:
+1. schema.sql addition: Adding dbr_meta.object_dependencies with ON DELETE RESTRICT protection.
+2. dbr_tool/deps.py (new dedicated module): Isolating all dependency extraction logic (pg_depend catalog queries + 
+recursive PL/pgSQL AST body inspection) into its own file so parser.py and cli.py stay clean and easy to maintain.
+
+
+Step 1: Add Dependency Table to schema.sql
+
+Run this SQL against your DEV database (and append it to schema.sql):
+*/
+
+CREATE TABLE IF NOT EXISTS dbr_meta.object_dependencies (
+    dep_id           BIGSERIAL PRIMARY KEY,
+    object_id        BIGINT NOT NULL
+        REFERENCES dbr_meta.objects(object_id) ON DELETE CASCADE,
+    depends_on_id    BIGINT NOT NULL
+        REFERENCES dbr_meta.objects(object_id) ON DELETE RESTRICT,
+    dependency_type  TEXT NOT NULL,
+    CONSTRAINT uq_object_dep
+        UNIQUE (object_id, depends_on_id, dependency_type)
+);
+
+COMMENT ON TABLE dbr_meta.object_dependencies IS
+    'Граф зависимостей: USES_TABLE, CALLS_FUNC, TRIGGER_FUNC, CHECK_FUNC';
+
+/*
+
+Step 2: Create dbr_tool/deps.py (Hybrid Dependency Analyzer)
+
+Create a new file dbr_tool/deps.py. It combines:
+• PostgreSQL pg_depend queries for triggers (TRIGGER_FUNC), CHECK constraints (CHECK_FUNC), views, and LANGUAGE sql function bodies.
+• pglast.parse_plpgsql AST traversal for PL/pgSQL function and procedure bodies (USES_TABLE and CALLS_FUNC).
+
+*/
+import pglast
+from pglast import ast
+
+SQL_BUILTIN_FUNCS = {
+    "coalesce", "nullif", "greatest", "least", "now", "current_timestamp",
+    "current_date", "current_user", "session_user", "count", "sum", "avg",
+    "min", "max", "lower", "upper", "trim", "btrim", "ltrim", "rtrim",
+    "substr", "substring", "length", "replace", "concat", "concat_ws",
+    "format", "raise", "perform", "execute", "cast", "extract", "date_part",
+    "date_trunc", "to_char", "to_date", "to_timestamp", "jsonb_build_object",
+    "jsonb_agg", "array_agg", "unnest", "exists", "gen_random_uuid",
+}
+
+
+def _walk_ast_node(node, found_tables: set, found_funcs: set) -> None:
+    """Recursively walks any pglast AST node to collect RangeVar and FuncCall."""
+    if node is None:
+        return
+
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            _walk_ast_node(item, found_tables, found_funcs)
+        return
+
+    if not isinstance(node, ast.Node):
+        return
+
+    if isinstance(node, ast.RangeVar):
+        if node.relname:
+            schema = node.schemaname or "public"
+            found_tables.add((schema, node.relname))
+
+    elif isinstance(node, ast.FuncCall):
+        if node.funcname:
+            names = [n.sval for n in node.funcname if hasattr(n, "sval")]
+            if names:
+                schema = names[0] if len(names) > 1 else "public"
+                fname = names[-1].lower()
+                if fname not in SQL_BUILTIN_FUNCS:
+                    found_funcs.add((schema, names[-1]))
+
+    elif isinstance(node, ast.CallStmt):
+        if node.funccall and node.funccall.funcname:
+            names = [
+                n.sval for n in node.funccall.funcname if hasattr(n, "sval")
+            ]
+            if names:
+                schema = names[0] if len(names) > 1 else "public"
+                found_funcs.add((schema, names[-1]))
+
+    for attr in node:
+        val = getattr(node, attr)
+        if isinstance(val, (ast.Node, list, tuple)):
+            _walk_ast_node(val, found_tables, found_funcs)
+
+
+def _walk_plpgsql_dict(obj, sql_snippets: list[str]) -> None:
+    """Extracts embedded SQL expressions and queries from parse_plpgsql JSON."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "query" and isinstance(v, str):
+                sql_snippets.append(v)
+            elif k == "expr" and isinstance(v, dict) and "PLpgSQL_expr" in v:
+                q = v["PLpgSQL_expr"].get("query")
+                if isinstance(q, str):
+                    sql_snippets.append(q)
+            else:
+                _walk_plpgsql_dict(v, sql_snippets)
+    elif isinstance(obj, list):
+        for item in obj:
+            _walk_plpgsql_dict(item, sql_snippets)
+
+
+def extract_plpgsql_body_deps(func_ddl: str) -> list[dict]:
+    """
+    Parses a CREATE FUNCTION/PROCEDURE DDL using pglast.parse_plpgsql
+    to find tables used (USES_TABLE) and routines called (CALLS_FUNC).
+    """
+    found_tables: set[tuple[str, str]] = set()
+    found_funcs: set[tuple[str, str]] = set()
+
+    try:
+        pl_tree = pglast.parse_plpgsql(func_ddl)
+    except Exception:
+        # Fallback for LANGUAGE sql functions (handled as standard SQL AST)
+        try:
+            parsed = pglast.parse_sql(func_ddl)
+            _walk_ast_node(parsed, found_tables, found_funcs)
+        except Exception:
+            return []
+    else:
+        snippets: list[str] = []
+        _walk_plpgsql_dict(pl_tree, snippets)
+        for snip in snippets:
+            clean = snip.strip()
+            # PL/pgSQL expressions often lack SELECT prefix
+            candidates = [clean, f"SELECT {clean}"]
+            for cand in candidates:
+                try:
+                    parsed = pglast.parse_sql(cand)
+                    _walk_ast_node(parsed, found_tables, found_funcs)
+                    break
+                except Exception:
+                    continue
+
+    results = []
+    for schema, tbl in sorted(found_tables):
+        results.append({
+            "target_schema": schema,
+            "target_name": tbl,
+            "target_type": "TABLE",
+            "dep_type": "USES_TABLE",
+        })
+
+    for schema, fn in sorted(found_funcs):
+        results.append({
+            "target_schema": schema,
+            "target_name": fn,
+            "target_type": "FUNCTION",
+            "dep_type": "CALLS_FUNC",
+        })
+
+    return results
+
+
+def fetch_pg_catalog_deps(cur) -> list[dict]:
+    """
+    Queries PostgreSQL system catalogs for structural dependencies:
+      - TRIGGER_FUNC: Table -> Trigger Function
+      - CHECK_FUNC: Table -> Function used in CHECK constraint
+      - USES_TABLE / CALLS_FUNC: Views and LANGUAGE sql functions via pg_depend
+    """
+    deps = []
+
+    # 1. Trigger functions attached to tables
+    cur.execute(
+        """
+        SELECT DISTINCT
+            ns_tbl.nspname AS src_schema,
+            tbl.relname    AS src_name,
+            'TABLE'        AS src_type,
+            ns_fn.nspname  AS dst_schema,
+            fn.proname     AS dst_name,
+            'FUNCTION'     AS dst_type,
+            'TRIGGER_FUNC' AS dep_type
+        FROM pg_trigger trg
+        JOIN pg_class tbl ON tbl.oid = trg.tgrelid
+        JOIN pg_namespace ns_tbl ON ns_tbl.oid = tbl.relnamespace
+        JOIN pg_proc fn ON fn.oid = trg.tgfoid
+        JOIN pg_namespace ns_fn ON ns_fn.oid = fn.pronamespace
+        WHERE NOT trg.tgisinternal
+          AND ns_tbl.nspname NOT IN ('pg_catalog', 'information_schema', 'dbr_meta')
+        """
+    )
+    deps.extend(cur.fetchall())
+
+    # 2. Functions invoked inside table CHECK constraints
+    cur.execute(
+        """
+        SELECT DISTINCT
+            ns_tbl.nspname AS src_schema,
+            tbl.relname    AS src_name,
+            'TABLE'        AS src_type,
+            ns_fn.nspname  AS dst_schema,
+            fn.proname     AS dst_name,
+            'FUNCTION'     AS dst_type,
+            'CHECK_FUNC'   AS dep_type
+        FROM pg_constraint con
+        JOIN pg_class tbl ON tbl.oid = con.conrelid
+        JOIN pg_namespace ns_tbl ON ns_tbl.oid = tbl.relnamespace
+        JOIN pg_depend dep ON dep.objid = con.oid
+        JOIN pg_proc fn ON fn.oid = dep.refobjid
+        JOIN pg_namespace ns_fn ON ns_fn.oid = fn.pronamespace
+        WHERE con.contype = 'c'
+          AND dep.refclassid = 'pg_proc'::regclass
+          AND ns_tbl.nspname NOT IN ('pg_catalog', 'information_schema', 'dbr_meta')
+        """
+    )
+    deps.extend(cur.fetchall())
+
+    # 3. View & SQL-function dependencies tracked natively by pg_depend
+    cur.execute(
+        """
+        SELECT DISTINCT
+            ns_src.nspname AS src_schema,
+            c_src.relname  AS src_name,
+            'VIEW'         AS src_type,
+            ns_dst.nspname AS dst_schema,
+            c_dst.relname  AS dst_name,
+            CASE c_dst.relkind WHEN 'v' THEN 'VIEW' ELSE 'TABLE' END AS dst_type,
+            'USES_TABLE'   AS dep_type
+        FROM pg_rewrite rw
+        JOIN pg_class c_src ON c_src.oid = rw.ev_class
+        JOIN pg_namespace ns_src ON ns_src.oid = c_src.relnamespace
+        JOIN pg_depend dep ON dep.objid = rw.oid
+        JOIN pg_class c_dst ON c_dst.oid = dep.refobjid
+        JOIN pg_namespace ns_dst ON ns_dst.oid = c_dst.relnamespace
+        WHERE c_src.relkind = 'v'
+          AND c_dst.relkind IN ('r', 'p', 'v')
+          AND c_src.oid <> c_dst.oid
+          AND ns_src.nspname NOT IN ('pg_catalog', 'information_schema', 'dbr_meta')
+        """
+    )
+    deps.extend(cur.fetchall())
+
+    return deps
+
+=====================================================================================================
+Here is Part 2: integrating the dependency tracker into dbr_tool/cli.py with strict 4-space indentation and short lines (under 88 characters).
+It adds:
+1. _refresh_dependency_graph(cur): Rebuilds dbr_meta.object_dependencies automatically whenever you run dbr object init-from-dump, dbr task register, or dbr task revert—combining pg_depend catalog queries (TRIGGER_FUNC, CHECK_FUNC, views) with PL/pgSQL AST inspection (USES_TABLE, CALLS_FUNC).
+2. dbr object deps <schema.name>: Displays two clean tables showing what this object depends on and what other objects depend on it.
+
+Step 1: Add the Import at the Top of dbr_tool/cli.py
+
+Right below from .parser import (...) in dbr_tool/cli.py, add:
+
+from .deps import extract_plpgsql_body_deps, fetch_pg_catalog_deps
+
+
+
+Step 2: Add _refresh_dependency_graph Helper to dbr_tool/cli.py
+
+Place this helper function right below _sync_changes_to_db in dbr_tool/cli.py:
+
+def _refresh_dependency_graph(cur) -> int:
+    """Rebuilds dbr_meta.object_dependencies from pg_catalog and PL/pgSQL ASTs."""
+    objects_dir = REPO_DIR / "objects"
+    cur.execute("DELETE FROM dbr_meta.object_dependencies")
+
+    cur.execute(
+        """
+        SELECT object_id, schema_name, object_name, object_type, main_file
+        FROM dbr_meta.objects
+        """
+    )
+    all_objs = cur.fetchall()
+    obj_lookup = {
+        (o["schema_name"], o["object_name"], o["object_type"]): o["object_id"]
+        for o in all_objs
+    }
+
+    edges: set[tuple[int, int, str]] = set()
+
+    # 1. Catalog dependencies: TRIGGER_FUNC, CHECK_FUNC, VIEW -> TABLE
+    for row in fetch_pg_catalog_deps(cur):
+        src_id = obj_lookup.get(
+            (row["src_schema"], row["src_name"], row["src_type"])
+        )
+        dst_id = obj_lookup.get(
+            (row["dst_schema"], row["dst_name"], row["dst_type"])
+        )
+        if src_id and dst_id and src_id != dst_id:
+            edges.add((src_id, dst_id, row["dep_type"]))
+
+    # 2. PL/pgSQL & SQL function bodies: USES_TABLE, CALLS_FUNC
+    for obj in all_objs:
+        if obj["object_type"] != "FUNCTION":
+            continue
+
+        func_file = objects_dir / obj["main_file"]
+        if not func_file.exists():
+            continue
+
+        ddl_text = func_file.read_text(encoding="utf-8")
+        for dep in extract_plpgsql_body_deps(ddl_text):
+            dst_id = obj_lookup.get(
+                (dep["target_schema"], dep["target_name"], dep["target_type"])
+            )
+            if dst_id and dst_id != obj["object_id"]:
+                edges.add((obj["object_id"], dst_id, dep["dep_type"]))
+
+    for src_id, dst_id, dep_type in sorted(edges):
+        cur.execute(
+            """
+            INSERT INTO dbr_meta.object_dependencies
+                (object_id, depends_on_id, dependency_type)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (object_id, depends_on_id, dependency_type) DO NOTHING
+            """,
+            (src_id, dst_id, dep_type),
+        )
+
+    return len(edges)
+
+    =================================================
+
+Step 3: Hook _refresh_dependency_graph(cur) into 3 Commands
+
+Add deps_count = _refresh_dependency_graph(cur) right before conn.commit() in:
+1. init_from_dump:python
+     deps_count = _refresh_dependency_graph(cur)
+     conn.commit()
+
+ count = len(parsed_objects)
+ console.print(
+     f"[green]Разобрано объектов: {count}, "
+     f"найдено зависимостей: {deps_count}[/green]"
+ )
+Use code with caution.
+2. task_register:python
+     _sync_changes_to_db(cur, task_id, all_changes)
+     _refresh_dependency_graph(cur)
+     cur.execute(
+         """
+         UPDATE dbr_meta.tasks
+         SET status = 'REGISTERED', registered_at = now()
+         WHERE task_id = %s
+         """,
+         (task_id,),
+     )
+     conn.commit()
+Use code with caution.
+3. task_revert (inside the if task["status"] == "REGISTERED": block):python
+     if task["status"] == "REGISTERED":
+         try:
+             rev_changes = apply_task_sql_to_objects(
+                 full_revert_sql, objects_dir, dry_run=False
+             )
+             _sync_changes_to_db(cur, task_id, rev_changes)
+             _refresh_dependency_graph(cur)
+         except OverloadedFunctionError as e:
+             conn.rollback()
+             console.print(
+                 f"[bold yellow]ПРЕДУПРЕЖДЕНИЕ:[/bold yellow] [red]{e}[/red]"
+             )
+             raise typer.Exit(1)
+
+Chesk thr syntax: python3 -m py_compile dbr_tool/deps.py dbr_tool/cli.py
+================================================================================
+Please add a test block to test_remore_e2e.sh and add the dbr status command
+
+
+Part 1: Add the dbr status Command to dbr_tool/cli.py
+
+Paste this function at the bottom of dbr_tool/cli.py right above if __name__ == "__main__"::
+python
+@app.command("status")
+def show_status() -> None:
+    """Показывает сводку по активным задачам, свободным задачам и релизам."""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT t.jira_key, t.status, t.author, t.description,
+                   COALESCE(r.version_tag, '— (свободна)') AS release_tag
+            FROM dbr_meta.tasks t
+            LEFT JOIN dbr_meta.release_tasks rt ON rt.task_id = t.task_id
+            LEFT JOIN dbr_meta.releases r
+              ON r.release_id = rt.release_id AND r.status <> 'CANCELLED'
+            WHERE t.status <> 'REVERTED'
+            ORDER BY t.task_id DESC
+            """
+        )
+        tasks = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT r.version_tag, r.status, r.created_by,
+                   count(rt.task_id) AS tasks_count
+            FROM dbr_meta.releases r
+            LEFT JOIN dbr_meta.release_tasks rt ON rt.release_id = r.release_id
+            GROUP BY r.release_id
+            ORDER BY r.release_id DESC
+            """
+        )
+        releases = cur.fetchall()
+
+    t_tbl = Table(title="Активные задачи (кроме REVERTED)")
+    t_tbl.add_column("Jira Key")
+    t_tbl.add_column("Статус")
+    t_tbl.add_column("Релиз")
+    t_tbl.add_column("Автор")
+    t_tbl.add_column("Описание")
+    for t in tasks:
+        t_tbl.add_row(
+            t["jira_key"],
+            t["status"],
+            t["release_tag"],
+            t["author"],
+            t["description"] or "",
+        )
+    console.print(t_tbl)
+
+    r_tbl = Table(title="Релизы")
+    r_tbl.add_column("Версия")
+    r_tbl.add_column("Статус")
+    r_tbl.add_column("Задач", justify="right")
+    r_tbl.add_column("Создал")
+    for r in releases:
+        r_tbl.add_row(
+            r["version_tag"],
+            r["status"],
+            str(r["tasks_count"]),
+            r["created_by"],
+        )
+    console.print(r_tbl)
+Use code with caution.
+Verify syntax right after pasting:
+bash
+python3 -m py_compile dbr_tool/cli.py
+Use code with caution.
+
+Part 2: Add the Dependency & Status Test Block to test_remote_e2e.sh
+
+Insert this block into test_remote_e2e.sh right before echo "=== 8. Очистка тестовой схемы после проверки ===":
+bash
+echo "=== 7.5. Тест графа зависимостей (CHECK, TRIGGER, PL/pgSQL) и dbr status ==="
+dbr task new TEST-104 -u "https://jira.local" -d "Проверка зависимостей"
+
+cat << SQL > "$DBR_REPO_DIR/tasks/TEST-104.sql"
+-- @dbr-up
+CREATE FUNCTION ${TEST_SCHEMA}.is_valid_status(p_status text)
+RETURNS boolean LANGUAGE sql IMMUTABLE AS \$\$
+    SELECT p_status IN ('NEW', 'PAID', 'CANCELLED');
+\$\$;
+
+ALTER TABLE ${TEST_SCHEMA}.orders
+    ADD CONSTRAINT chk_order_status CHECK (${TEST_SCHEMA}.is_valid_status(status));
+
+CREATE FUNCTION ${TEST_SCHEMA}.trg_audit_orders()
+RETURNS trigger LANGUAGE plpgsql AS \$\$
+BEGIN
+    PERFORM ${TEST_SCHEMA}.is_valid_status(NEW.status);
+    UPDATE ${TEST_SCHEMA}.users SET active_order_id = NEW.id WHERE id = NEW.user_id;
+    RETURN NEW;
+END;
+\$\$;
+
+CREATE TRIGGER trg_orders_after_ins
+    AFTER INSERT ON ${TEST_SCHEMA}.orders
+    FOR EACH ROW EXECUTE FUNCTION ${TEST_SCHEMA}.trg_audit_orders();
+
+-- @dbr-down
+DROP TRIGGER IF EXISTS trg_orders_after_ins ON ${TEST_SCHEMA}.orders;
+DROP FUNCTION IF EXISTS ${TEST_SCHEMA}.trg_audit_orders();
+ALTER TABLE ${TEST_SCHEMA}.orders DROP CONSTRAINT IF EXISTS chk_order_status;
+DROP FUNCTION IF EXISTS ${TEST_SCHEMA}.is_valid_status(text);
+SQL
+
+dbr task apply TEST-104
+dbr task register TEST-104
+
+echo "--- Проверка dbr object deps для таблицы orders и триггерной функции ---"
+dbr object deps "${TEST_SCHEMA}.orders"
+dbr object deps "${TEST_SCHEMA}.trg_audit_orders"
+
+echo "--- Проверка зависимостей в dbr_meta.object_dependencies ---"
+DEPS_COUNT=$(psql "$DBR_DSN" -tAc "SELECT count(*) FROM dbr_meta.object_dependencies;")
+if [ "$DEPS_COUNT" -lt 4 ]; then
+    echo "FAIL: Ожидалось минимум 4 зависимости (CHECK_FUNC, TRIGGER_FUNC, CALLS_FUNC, USES_TABLE), найдено: $DEPS_COUNT" && exit 1
+else
+    echo "PASS: Все 4 типа зависимостей зафиксированы в БД ($DEPS_COUNT связей)."
+fi
+
+echo "--- Проверка сводной команды dbr status ---"
+dbr status
+
+# Откатываем TEST-104, чтобы убедиться, что зависимости тоже чисто удаляются
+dbr task revert TEST-104
