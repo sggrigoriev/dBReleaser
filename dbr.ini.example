@@ -1,0 +1,18 @@
+[default]
+env = dev
+
+[dev]
+host = 127.0.0.1
+port = 5432
+dbname = dev_db
+user = db_user
+password = change_me
+repo_dir = ./sqls
+
+[staging]
+host = 10.0.0.2
+port = 5432
+dbname = staging_db
+user = db_user
+password = change_me
+repo_dir = ./sqls
